@@ -43,7 +43,7 @@ struct SettingsView: View {
   }
 
   private var original: Bot? {
-    store.bots.first { $0.id == store.settingsBotID } ?? store.bot ?? store.bots.first
+    store.bots.first { $0.id == store.settingsBotID } ?? store.bots.first
   }
   private var changed: Bool { draft.map { $0 != original } ?? false }
   private var valid: Bool {

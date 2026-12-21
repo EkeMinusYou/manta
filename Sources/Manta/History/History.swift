@@ -110,6 +110,10 @@ final class History {
         return Dictionary(uniqueKeysWithValues: rows)
     }
 
+    func message(_ id: String) throws -> Message? {
+        try messages("WHERE id = ? LIMIT 1", [.text(id)]).first
+    }
+
     func recent(limit: Int) throws -> [Message] {
         guard limit > 0 else { return [] }
         return try messages(

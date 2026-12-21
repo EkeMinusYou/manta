@@ -110,7 +110,8 @@ extension Job {
   func continuation(afterCleanup instruction: String) -> Job {
     Job(
       botID: botID, project: project, choice: choice,
-      prompt: instruction, originMessageID: originMessageID, previousJobID: id)
+      prompt: instruction, originMessageID: originMessageID, previousJobID: id,
+      workID: workID, botName: botName, chatOrigin: chatOrigin)
   }
 }
 

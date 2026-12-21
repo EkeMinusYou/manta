@@ -12,6 +12,8 @@ struct Library: Codable {
   var jobs: [Job] = []
   var upkeep: [String: String] = [:]
   var sessions: [String: String] = [:]
+  var chatChoice: Choice?
+  var receipts: [WorkReceipt]?
   var worktreeCleanupPolicy: WorktreeCleanupPolicy?
   var worktreeCleanupLastRun: WorktreeCleanupReport?
 
@@ -45,6 +47,9 @@ struct Library: Codable {
         throw MantaError("設定に不正な識別子があります。")
       }
       library.restoreProjectAssignments()
+      for i in library.receipts?.indices ?? 0..<0 where library.receipts?[i].outcome == nil {
+        library.receipts?[i].outcome = .interrupted
+      }
       for i in library.jobs.indices where library.jobs[i].active {
         library.jobs[i].status = "中断"
         if !library.jobs[i].queued.isEmpty {
@@ -97,11 +102,22 @@ struct Library: Codable {
       to: home.appendingPathComponent("native.json"), options: .atomic)
   }
 
+  // This adapter lets the chat use the existing timeline and CLI without granting a bot's rights.
+  static let chatID = "@chat"
+
+  func conversation(_ id: String) -> Bot? {
+    guard id == Self.chatID else { return bots.first { $0.id == id } }
+    let choice = chatChoice ?? Choice()
+    return Bot(id: id, name: "Manta", allowed: choice.accountID.isEmpty ? [] : [choice.accountID],
+               main: choice, upkeepDays: 0)
+  }
+
   func account(_ choice: Choice, for botID: String, home: URL) throws -> Account {
-    guard let bot = bots.first(where: { $0.id == botID }),
+    guard let bot = conversation(botID),
       bot.allowed.contains(choice.accountID),
       let account = accounts.first(where: { $0.id == choice.accountID })
     else {
+      if botID == Self.chatID { throw MantaError("チャット用のアカウントを選んでください。") }
       throw MantaError("Bot 設定で利用を許可したアカウントを選んでください。")
     }
     let url = home.appendingPathComponent("accounts/\(account.id)")

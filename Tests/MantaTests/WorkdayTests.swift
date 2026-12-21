@@ -1,0 +1,286 @@
+import Foundation
+import Testing
+@testable import Manta
+
+@MainActor
+struct WorkdayTests {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let chat = Account(provider: .codex, name: "personal")
+  let work = Account(provider: .claude, name: "work")
+
+  private func cleanup() { try? FileManager.default.removeItem(at: root) }
+
+  @Test func personalChatIsIndependentAndSharesOnlyItsOwnDraft() throws {
+    defer { cleanup() }
+    let store = Store(home: root, opensToday: true)
+    #expect(store.selected == Library.chatID && store.bots.isEmpty)
+    store.addAccount(chat)
+    store.addAccount(work)
+    store.addBot("Bot A", accountID: work.id)
+    let id = store.selected
+    store.draft = "担当者用"
+    try store.record(id, "user", "社内用")
+    try store.history(id).remember("担当者の取り決め", source: nil)
+    store.library.sessions[id] = "assigned"
+    store.navigate(.today)
+    #expect(store.bot?.main.accountID == "")
+    #expect(store.draft.isEmpty && store.memory.isEmpty)
+    #expect(try store.search("社内用").isEmpty)
+    #expect(store.setChatChoice(Choice(accountID: chat.id)))
+    #expect(store.usageAccounts == [chat])
+    #expect(throws: MantaError.self) {
+      try store.library.account(Choice(accountID: work.id), for: Library.chatID, home: root)
+    }
+    #expect(throws: MantaError.self) {
+      try store.library.account(Choice(accountID: chat.id), for: id, home: root)
+    }
+    let user = try store.record(Library.chatID, "user", "会議メモを作って")
+    store.draft = "入力中"
+    store.navigate(.chat)
+    #expect(store.draft == "入力中")
+    var turn = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    turn.requestID = user
+    turn.choice = store.bot?.main
+    let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(Library.chatID),
+                                 projects: store.projects, context: "")
+    #expect(!prompt.contains("社内用") && !prompt.contains("担当者の取り決め"))
+    turn.output = "会議メモです。\n" + turn.prefix + #"{"resultTitle":"会議メモ","remember":"not permitted"}"#
+    store.turns[Library.chatID] = turn
+    store.finish(Library.chatID, failure: nil)
+    let receipt = try #require(store.workItems.first)
+    #expect(receipt.status == "完了" && receipt.source?.message == user)
+    #expect(receipt.accountIDs == [chat.id])
+    #expect(!FileManager.default.fileExists(atPath: store.folder(Library.chatID).appendingPathComponent("MEMORY.md").path))
+    store.navigate(.requests)
+    store.navigate(.conversation, botID: id)
+    #expect(store.draft == "担当者用")
+    #expect(try store.search("会議メモ").isEmpty)
+    store.goBack()
+    store.goBack()
+    #expect(store.page == .chat && store.draft == "入力中")
+    store.library.sessions[Library.chatID] = "personal"
+    #expect(store.setChatChoice(Choice(accountID: work.id)))
+    #expect(store.library.sessions[id] == "assigned")
+    #expect(store.library.sessions[Library.chatID] == nil)
+    let restored = Store(home: root, opensToday: true)
+    #expect(restored.bots.count == 1 && restored.messages.count == 2)
+    #expect(restored.bot?.main.accountID == work.id)
+    #expect(restored.workItems.first?.accountIDs == [chat.id])
+    #expect(restored.workItems.first?.id == receipt.id)
+    #expect(try restored.history(Library.chatID).message(user)?.text == "会議メモを作って")
+  }
+
+  @Test func chatDoesNotTurnEveryQuestionIntoARequest() throws {
+    defer { cleanup() }
+    let store = Store(home: root, opensToday: true)
+    let id = try store.record(Library.chatID, "user", "こんにちは")
+    var turn = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    turn.requestID = id
+    turn.output = "こんにちは！"
+    store.turns[Library.chatID] = turn
+    store.finish(Library.chatID, failure: nil)
+    #expect(store.workItems.isEmpty)
+    let answer = try #require(store.messages.last)
+    let key = try store.keepResult(answer, in: Library.chatID)
+    #expect(try store.keepResult(answer, in: Library.chatID) == key)
+    #expect(store.workItems.count == 1)
+    #expect(store.workItems.first?.title == "こんにちは")
+  }
+
+  @Test func oneRequestGroupsJobsAndSurvivesApprovalAndRestart() throws {
+    defer { cleanup() }
+    let store = Store(home: root)
+    store.addAccount(chat)
+    store.addBot("ヤッチョ", accountID: chat.id)
+    var bot = try #require(store.bot)
+    for path in ["one", "two"] { store.addProject(root.appendingPathComponent(path)) }
+    bot.projectIDs = store.projects.map(\.id)
+    #expect(store.saveBot(bot))
+    let id = try store.record(bot.id, "user", "両方を調べて")
+    var turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    turn.requestID = id
+    turn.output = bot.projectIDs.map {
+      turn.prefix + #"{"project":"\#($0)","task":"テスト"}"#
+    }.joined(separator: "\n")
+    store.turns[bot.id] = turn
+    store.finish(bot.id, failure: nil)
+    let item = try #require(store.workItems.first)
+    #expect(store.workItems.count == 1 && item.approvals.count == 2)
+    #expect(item.status == "承認待ち" && item.source?.message == id)
+    let job = try #require(item.approvals.first?.proposal)
+    #expect(job.workID == item.id)
+    store.answer(item.approvals[0], 1)
+    #expect(store.workItems.first?.status == "承認待ち")
+    store.answer(item.approvals[1], 1)
+    #expect(Store(home: root).workItems.first?.status == "見送り")
+    var pastJobs = store.projects.map {
+      Job(botID: bot.id, project: $0, choice: bot.main, prompt: "履歴",
+          status: "完了", originMessageID: "shared-id")
+    }
+    pastJobs[1].status = "失敗"
+    let other = Job(botID: "other", project: pastJobs[0].project, choice: bot.main,
+                    prompt: "別の依頼", status: "完了", originMessageID: "shared-id")
+    let results = WorkItem.collect(jobs: pastJobs + [other], runs: [], receipts: [], approvals: [])
+    #expect(results.count == 2)
+    #expect(results.first { $0.ownerID == bot.id }?.status == "失敗")
+  }
+
+  @Test func changingNextOwnerDoesNotRewriteAClaimedOccurrence() throws {
+    defer { cleanup() }
+    let first = Bot(id: "a", name: "ソラ", allowed: [chat.id], main: Choice(accountID: chat.id),
+                    worker: Choice(accountID: work.id), upkeepDays: 0)
+    let second = Bot(id: "b", name: "ミナ", allowed: [work.id], main: Choice(accountID: work.id), upkeepDays: 0)
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var reservation = Automation(botID: first.id, name: "週報", prompt: "リリース件数",
+                                 recurrence: .weekly, startsAt: start, timeZone: "Asia/Tokyo")
+    let scheduler = Scheduler(home: root)
+    #expect(scheduler.save(reservation))
+    func tick(_ time: Date) {
+      scheduler.tick(bots: [first, second], now: time, run: { _, _, _ in }, upkeep: { _ in })
+    }
+    tick(start)
+    let run = try #require(scheduler.runs.first)
+    scheduler.attachOrigin("source", to: run.id)
+    reservation.botID = second.id
+    reservation.prompt = "翌週の確認事項"
+    #expect(scheduler.save(reservation))
+    scheduler.finish(run.id, result: "前回の結果")
+    tick(start)
+    #expect(scheduler.runs.count == 1)
+    let next = try #require(scheduler.automations.first?.nextRunAt)
+    tick(next)
+    #expect(scheduler.runs.count == 2)
+    #expect(scheduler.runs.last?.botID == second.id)
+    #expect(scheduler.runs.last?.choice?.accountID == work.id)
+    reservation.botID = ""
+    #expect(scheduler.save(reservation))
+    scheduler.setEnabled(true, for: reservation.id)
+    #expect(scheduler.automations.first?.enabled == false)
+    #expect(scheduler.automations.first?.pauseReason != nil)
+    tick(next.addingTimeInterval(8 * 86400))
+    #expect(scheduler.runs.count == 2)
+    scheduler.remove(reservation.id)
+    let restored = Scheduler(home: root)
+    #expect(restored.automations.isEmpty && restored.runs.count == 2)
+    let original = try #require(restored.runs.first)
+    #expect(original.botName == first.name && original.choice == first.main)
+    #expect(original.prompt == "リリース件数" && original.originMessageID == "source")
+    #expect(original.result == "前回の結果" && original.outcome == .completed)
+    #expect(restored.runs.last?.outcome == .interrupted)
+  }
+
+  @Test func missingAssigneePausesEvenIfTheyReturnLater() throws {
+    defer { cleanup() }
+    let scheduler = Scheduler(home: root)
+    let entry = Automation(botID: "missing", name: "週報", prompt: "集計", startsAt: .distantPast)
+    #expect(scheduler.save(entry))
+    for bots in [[], [Bot(id: "missing", name: "帰ってきた担当")]] {
+      scheduler.tick(bots: bots, run: { _, _, _ in Issue.record("Unexpected dispatch") }, upkeep: { _ in })
+    }
+    #expect(scheduler.automations.first?.assigned == false)
+    #expect(scheduler.automations.first?.enabled == false)
+    #expect(scheduler.runs.isEmpty)
+  }
+  @Test func chatHandoffConfirmsOnlyTheEditedTaskAndUsesAnIndependentSession() async throws {
+    defer { cleanup() }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let cli = root.appendingPathComponent("fixture")
+    try #"""
+    #!/bin/sh
+    set -eu
+    read -r init
+    echo '{"id":1,"result":{}}'
+    read -r ready
+    read -r session
+    echo '{"id":2,"result":{"thread":{"id":"test"}}}'
+    read -r prompt
+    echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+    printf '%s\n%s\n' "$CODEX_HOME" "$prompt" > "$PWD/observed"
+    case "$PWD" in
+      */chat)
+        prefix=$(printf '%s' "$prompt" | grep -o 'MANTA\[[A-Z0-9-]*\]' | head -1)
+        printf '{"method":"item/agentMessage/delta","params":{"threadId":"test","itemId":"a","delta":"依頼先を確認してください。\\n%s{\\"project\\":\\"web\\",\\"task\\":\\"proposal\\"}"}}\n' "$prefix"
+        ;;
+      */web)
+        echo '{"method":"item/agentMessage/delta","params":{"threadId":"test","itemId":"a","delta":"worker result"}}'
+        ;;
+      *) exit 2 ;;
+    esac
+    echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"status":"completed"}}}'
+    """#.write(to: cli, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    let store = Store(home: root, opensToday: true, executable: { _ in cli })
+    let worker = Account(provider: .codex, name: "assigned")
+    store.addAccount(chat)
+    store.addAccount(worker)
+    #expect(store.setChatChoice(Choice(accountID: chat.id, mode: "read-only")))
+    store.addBot("開発", accountID: worker.id)
+    var bot = try #require(store.bot)
+    let project = root.appendingPathComponent("web")
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    store.addProject(project)
+    bot.projectIDs = store.projects.map(\.id)
+    #expect(store.saveBot(bot))
+    try store.history(bot.id).remember("private-bot-fact", source: nil)
+    let busy = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    store.turns[bot.id] = busy
+    store.navigate(.today)
+    store.draft = "request-private-chat"
+    store.send()
+    store.navigate(.chat)
+    try await FlowTests().wait { !store.busy }
+    #expect(store.turns[bot.id]?.nonce == busy.nonce)
+    #expect(store.library.jobs.isEmpty)
+    let approval = try #require(store.focusedApproval)
+    let handoff = try #require(approval.handoff)
+    let assignment = try #require(handoff.choices.first)
+    let workID = try #require(store.workItems.first?.id)
+    #expect(handoff.suggestedID == assignment.id)
+    #expect(try store.history(bot.id).recent(limit: 5).isEmpty)
+    #expect(store.confirmHandoff(approval.id, assignment: assignment, task: "approved-text"))
+    #expect(!store.confirmHandoff(approval.id, assignment: assignment, task: "duplicate"))
+    try await FlowTests().wait { store.library.jobs.first?.active == false }
+    let input = try String(contentsOf: project.appendingPathComponent("observed"), encoding: .utf8)
+    #expect(input.contains("codex/assigned") && input.contains("approved-text"))
+    #expect(!input.contains("request-private-chat") && !input.contains("private-bot-fact"))
+    #expect(!input.contains("proposal"))
+    #expect(store.workItems.count == 1)
+    #expect(store.workItem(workID)?.status == "完了")
+    #expect(store.workItem(workID)?.ownerID == bot.id)
+    #expect(store.messages.last?.text.contains("worker result") == true)
+    #expect(store.messages.last?.requestID == handoff.origin)
+    #expect(try store.history(bot.id).search("request-private-chat").isEmpty)
+    let restored = Store(home: root, opensToday: true)
+    #expect(restored.workItem(workID)?.source?.conversation == Library.chatID)
+    #expect(restored.workItem(workID)?.jobs.count == 1)
+  }
+
+  @Test func ambiguousProjectsAreNeverPickedAndRevocationBlocksAStaleApproval() throws {
+    defer { cleanup() }
+    let store = Store(home: root, opensToday: true)
+    store.addAccount(chat)
+    store.addProject(root.appendingPathComponent("web"))
+    for name in ["first", "second"] {
+      store.addBot(name, accountID: chat.id)
+      var bot = try #require(store.bot)
+      bot.projectIDs = store.projects.map(\.id)
+      #expect(store.saveBot(bot))
+    }
+    store.navigate(.chat)
+    let origin = try store.record(Library.chatID, "user", "web")
+    let approval = try store.proposeHandoff(project: "web", task: "qa", origin: origin)
+    store.pending = [approval]
+    #expect(approval.handoff?.suggestedID == nil)
+    let assignment = try #require(approval.handoff?.choices.first)
+    var bot = try #require(store.bots.first)
+    bot.projectIDs = []
+    #expect(store.saveBot(bot))
+    #expect(!store.confirmHandoff(approval.id, assignment: assignment, task: "qa"))
+    #expect(store.library.jobs.isEmpty)
+    store.draft = "別の入力"
+    store.returnHandoff(approval.id, text: "修正した内容")
+    #expect(store.draft == "別の入力\n\n修正した内容")
+    #expect(store.pending.isEmpty)
+    #expect(try store.history(bot.id).recent(limit: 5).isEmpty)
+  }
+}

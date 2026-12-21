@@ -17,6 +17,9 @@ final class Store: ObservableObject {
   let viewport = ConversationViewport()
   @Published private var previewWidth: DisplayPreferences.Width?
   var readingWidth: DisplayPreferences.Width { previewWidth ?? appearance.width }
+  @Published var page = DeskPage.conversation
+  @Published var jobFocus: String?
+  var backStack: [DeskLocation] = []
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
@@ -67,6 +70,7 @@ final class Store: ObservableObject {
   var worktreeCleanupLock: WorktreeCleanupLock?
   var nextWorktreeCleanupCheck: Date?
   var scheduledResults = [String: [String]]()
+  var scheduledOutcomes = [String: [WorkOutcome]]()
   private var drafts = [String: (String, MessageReply?)]()
   private var histories = [String: History]()
   private var readable = true
@@ -77,7 +81,7 @@ final class Store: ObservableObject {
     let ids = Set(bots.first { $0.id == botID }?.projectIDs ?? [])
     return projects.filter { ids.contains($0.id) }
   }
-  var bot: Bot? { bots.first { $0.id == selected } }
+  var bot: Bot? { library.conversation(selected) }
   var jobs: [Job] { library.jobs.filter { $0.botID == selected } }
   var approvals: [Approval] { pending.filter { $0.botID == selected } }
   var focusedApproval: Approval? {
@@ -92,7 +96,7 @@ final class Store: ObservableObject {
   var upkeepResult: String { library.upkeep[selected] ?? "" }
 
   init(
-    home: URL, readUsage: UsageReader? = nil,
+    home: URL, opensToday: Bool = false, readUsage: UsageReader? = nil,
     executable: @escaping (Provider) -> URL? = Workspace.executable
   ) {
     self.executable = executable
@@ -109,7 +113,7 @@ final class Store: ObservableObject {
       let recovered = loaded.recoverWorktreeCleanup(home: home)
       library = loaded
       if recovered { save() }
-      selectFirst()
+      if opensToday { navigate(.today, push: false) } else { selectFirst() }
     } catch {
       readable = false
       self.error = "設定の読み込みに失敗しました。保存を停止しています。\n" + error.localizedDescription
@@ -171,12 +175,14 @@ final class Store: ObservableObject {
     }
   }
 
-  func folder(_ id: String) -> URL { home.appendingPathComponent("bots/\(id)", isDirectory: true) }
+  func folder(_ id: String) -> URL {
+    home.appendingPathComponent(id == Library.chatID ? "chat" : "bots/\(id)", isDirectory: true)
+  }
   func history(_ id: String) throws -> History {
     if let h = histories[id] { return h }
-    guard bots.contains(where: { $0.id == id }), Library.valid(id),
+    guard library.conversation(id) != nil, (id == Library.chatID || Library.valid(id)),
       folder(id).resolvingSymlinksInPath().path
-        == home.resolvingSymlinksInPath().appendingPathComponent("bots/\(id)").path
+        == home.resolvingSymlinksInPath().appendingPathComponent(id == Library.chatID ? "chat" : "bots/\(id)").path
     else { throw MantaError("Bot の保存先が無効です。") }
     let h = try History(folder: folder(id))
     histories[id] = h
@@ -184,7 +190,9 @@ final class Store: ObservableObject {
   }
 
   func openSettings(_ page: SettingsPage = .bot, tab: BotSettingsTab = .basics) {
-    if !showsSettings { settingsBotID = selected }
+    if !showsSettings {
+      settingsBotID = bots.first(where: { $0.id == selected })?.id ?? bots.first?.id ?? ""
+    }
     settingsPage = page
     settingsBotTab = tab
     showsSettings = true
@@ -211,7 +219,8 @@ final class Store: ObservableObject {
       updated.bots.append(bot)
       try updated.save(home)
       library = updated
-      if !showsSettings || selected.isEmpty { selected = id }
+      if !showsSettings { navigate(.conversation, botID: id, push: false) }
+      else if selected.isEmpty && page == .conversation { selected = id }
       if showsSettings {
         settingsBotID = id
         settingsPage = .bot
@@ -270,7 +279,8 @@ final class Store: ObservableObject {
     candidate.bots[index] = updated
     if restart { candidate.sessions.removeValue(forKey: old.id) }
     guard saveSettings(candidate) else { return false }
-    for item in pending where item.botID == old.id {
+    pauseInvalidSchedules()
+    for item in pending where item.botID == old.id || item.proposal?.botID == old.id {
       if let proposal = item.proposal,
         accountChanged || old.worker != updated.worker || !assigned.contains(proposal.project.id)
       {
@@ -359,9 +369,20 @@ final class Store: ObservableObject {
       candidate.sessions.removeValue(forKey: candidate.bots[index].id)
     }
     guard saveSettings(candidate) else { return false }
+    pauseInvalidSchedules()
     for index in affectedBots { cancel(candidate.bots[index].id) }
     for item in pending where item.proposal?.project == project { answer(item, nil) }
     return true
+  }
+
+  func appendDraft(_ text: String, to conversation: String) {
+    guard library.conversation(conversation) != nil, !text.isEmpty else { return }
+    if selected == conversation {
+      draft += (draft.isEmpty ? "" : "\n\n") + text
+    } else {
+      let (old, reply) = drafts[conversation] ?? ("", nil)
+      drafts[conversation] = (old + (old.isEmpty ? "" : "\n\n") + text, reply)
+    }
   }
 
   func loadMore() {
@@ -442,7 +463,7 @@ final class Store: ObservableObject {
     return message.id
   }
   func refreshNotes() {
-    guard bot != nil else { return }
+    guard bot != nil, selected != Library.chatID else { return }
     attempt {
       let h = try history(selected)
       soul = try h.soul()
@@ -451,6 +472,7 @@ final class Store: ObservableObject {
     }
   }
   func saveNote(_ value: String, isSoul: Bool, baseline: String) {
+    guard selected != Library.chatID else { return }
     attempt {
       guard !busy else { throw MantaError("応答が終わってから保存してください。") }
       let h = try history(selected)
@@ -466,6 +488,7 @@ final class Store: ObservableObject {
   }
   func tidy() { tidy(selected) }
   func tidy(_ id: String) {
+    guard id != Library.chatID else { return }
     attempt {
       let result = try history(id).tidy()
       library.upkeep[id] = Date().formatted() + "  " + result
@@ -479,24 +502,22 @@ final class Store: ObservableObject {
     scheduler.tick(
       bots: bots, canRun: { self.turns[$0] == nil },
       run: { id, runID, prompt in
-        let automationID = self.scheduler.runs.last(where: { $0.id == runID })?.automationID
-        if let project = self.scheduler.automations.first(where: { $0.id == automationID })?
-          .project,
-          let bot = self.bots.first(where: { $0.id == id })
+        guard let run = self.scheduler.runs.last(where: { $0.id == runID }) else { return }
+        if let project = run.project, let choice = run.choice
         {
           guard self.projects(for: id).contains(project) else {
             self.notStarted(id, scheduled: runID, reason: self.unassignedProjectMessage(project))
             return
           }
-          let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
           do {
             let origin = try self.record(id, "system", "予約実行 · " + project.name + "\n" + prompt)
+            self.scheduler.attachOrigin(origin, to: runID)
             self.dispatch(
               Job(
                 botID: id, project: project, choice: choice, prompt: prompt, originMessageID: origin
               ),
               scheduled: runID)
-          } catch { self.scheduler.finish(runID, result: error.localizedDescription) }
+          } catch { self.scheduler.finish(runID, result: error.localizedDescription, outcome: .failed) }
         } else {
           self.submit(id, prompt, scheduled: runID)
         }

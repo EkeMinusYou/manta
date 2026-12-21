@@ -48,6 +48,19 @@ struct Automation: Identifiable, Codable {
     var timeZone = TimeZone.current.identifier
     var enabled = true
     var nextRunAt: Date?
+    var pauseReason: String?
+
+    var assigned: Bool { !botID.isEmpty }
+
+    func choice(for bot: Bot) -> Choice {
+        project == nil ? bot.main : bot.workerChoice
+    }
+
+    mutating func unassign() {
+        botID = ""
+        enabled = false
+        pauseReason = "担当が外れたため停止中です。担当を選び、内容を確認して再開してください。"
+    }
 
     var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -77,6 +90,15 @@ struct AutomationRun: Codable, Identifiable {
     var startedAt: Date
     var finishedAt: Date?
     var result: String?
+    // A past occurrence is independent of subsequent edits to the reservation or the bot.
+    var botName: String?
+    var choice: Choice?
+    var prompt: String?
+    var project: Project?
+    var originMessageID: String?
+    var outcome: WorkOutcome?
+
+    var workID: String { "run/" + id }
 }
 
 private struct ScheduleState: Codable {
@@ -110,6 +132,7 @@ final class Scheduler: ObservableObject {
             for index in saved.runs.indices where saved.runs[index].finishedAt == nil {
                 saved.runs[index].finishedAt = Date()
                 saved.runs[index].result = "アプリ終了により中断しました"
+                saved.runs[index].outcome = .interrupted
             }
             state = saved
             readable = true
@@ -128,6 +151,12 @@ final class Scheduler: ObservableObject {
         automation.startsAt = Calendar.current.dateInterval(of: .minute, for: value.startsAt)?.start ?? value.startsAt
         guard !automation.name.isEmpty && !automation.prompt.isEmpty else { return false }
 
+        if !automation.assigned { automation.unassign() }
+        else if automation.enabled { automation.pauseReason = nil }
+        else if let prior = state.automations.first(where: { $0.id == value.id }),
+            prior.botID != automation.botID || prior.project != automation.project {
+            automation.pauseReason = nil
+        }
         var updated = state
         if let index = updated.automations.firstIndex(where: { $0.id == value.id }) {
             let prior = updated.automations[index]
@@ -150,8 +179,30 @@ final class Scheduler: ObservableObject {
     func setEnabled(_ enabled: Bool, for id: String) {
         var updated = state
         guard let index = updated.automations.firstIndex(where: { $0.id == id }),
-              updated.automations[index].nextRunAt != nil else { return }
+              updated.automations[index].nextRunAt != nil,
+              !enabled || updated.automations[index].assigned else { return }
         updated.automations[index].enabled = enabled
+        updated.automations[index].pauseReason = nil
+        persist(updated)
+    }
+
+    func pauseInvalidAssignments(_ reason: (Automation) -> String?) {
+        var updated = state
+        var changed = false
+        for index in updated.automations.indices where updated.automations[index].enabled {
+            guard let problem = reason(updated.automations[index]) else { continue }
+            updated.automations[index].enabled = false
+            updated.automations[index].pauseReason = problem
+            changed = true
+        }
+        if changed { persist(updated) }
+    }
+
+    func attachOrigin(_ origin: String, to runID: String) {
+        var updated = state
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }),
+              updated.runs[index].originMessageID == nil else { return }
+        updated.runs[index].originMessageID = origin
         persist(updated)
     }
 
@@ -170,17 +221,30 @@ final class Scheduler: ObservableObject {
     ) {
         var busy = Set(state.runs.filter { $0.finishedAt == nil }.map(\.botID))
         let eligible = Set(bots.map(\.id))
+        var reconciled = state
+        var missing = false
+        for index in reconciled.automations.indices {
+            let reservation = reconciled.automations[index]
+            if reservation.nextRunAt != nil, reservation.assigned, !eligible.contains(reservation.botID) {
+                reconciled.automations[index].unassign()
+                missing = true
+            }
+        }
+        if missing, !persist(reconciled) { return }
         let due = state.automations
             .filter { $0.enabled && eligible.contains($0.botID) && ($0.nextRunAt.map { $0 <= now } ?? false) }
             .sorted { ($0.nextRunAt ?? now, $0.id) < ($1.nextRunAt ?? now, $1.id) }
 
         for automation in due {
-            guard !busy.contains(automation.botID), canRun(automation.botID),
+            guard let bot = bots.first(where: { $0.id == automation.botID }),
+                  !busy.contains(automation.botID), canRun(automation.botID),
                   let date = automation.nextRunAt,
                   let index = state.automations.firstIndex(where: { $0.id == automation.id }) else { continue }
             var updated = state
             let entry = AutomationRun(automationID: automation.id, botID: automation.botID, name: automation.name,
-                                      scheduledAt: date, startedAt: now)
+                                      scheduledAt: date, startedAt: now, botName: bot.name,
+                                      choice: automation.choice(for: bot), prompt: automation.prompt,
+                                      project: automation.project)
             updated.runs.append(entry)
             updated.automations[index].nextRunAt = automation.next(after: now)
             if updated.automations[index].nextRunAt == nil {
@@ -207,11 +271,12 @@ final class Scheduler: ObservableObject {
         }
     }
 
-    func finish(_ runID: String, result: String) {
+    func finish(_ runID: String, result: String, outcome: WorkOutcome = .completed) {
         var updated = state
         guard let index = updated.runs.firstIndex(where: { $0.id == runID && $0.finishedAt == nil }) else { return }
         updated.runs[index].finishedAt = Date()
         updated.runs[index].result = result
+        updated.runs[index].outcome = outcome
         persist(updated)
     }
 

@@ -12,22 +12,24 @@ extension Store {
   }
 
   @discardableResult
-  func requestWork(_ request: String, projectIDs: Set<String>) -> Bool {
+  func requestWork(_ request: String, projectIDs: Set<String>, for owner: String? = nil) -> Bool {
     let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, let bot else { return false }
+    guard !text.isEmpty, let bot = bots.first(where: { $0.id == (owner ?? selected) }) else {
+      return false
+    }
     let destinations = projects(for: bot.id).filter { projectIDs.contains($0.id) }
     guard !destinations.isEmpty, Set(destinations.map(\.id)) == projectIDs else {
       error = "この Bot が担当する作業先を選んでください。"
       return false
     }
     return attempt {
-      let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
+      let choice = bot.workerChoice
       _ = try agent(for: bot.id, choice: choice)
       if let lock = worktreeCleanupLock, destinations.contains(where: { lock.contains($0.path) }) {
         throw MantaError("worktree の整理が終わってから依頼を送ってください。")
       }
       let origin = try record(bot.id, "user", text)
-      if sourceMessageID != nil { restoreRecent() }
+      if selected == bot.id && sourceMessageID != nil { restoreRecent() }
       for project in destinations {
         dispatch(Job(
           botID: bot.id, project: project, choice: choice, prompt: text, originMessageID: origin))
@@ -41,7 +43,7 @@ extension Store {
   ) -> Bool {
     var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
     guard turns[id] == nil else {
-      if let scheduled { scheduler.finish(scheduled, result: "Bot を開始できませんでした。") }
+      if let scheduled { scheduler.finish(scheduled, result: "Bot を開始できませんでした。", outcome: .notStarted) }
       return false
     }
     do {
@@ -62,10 +64,11 @@ extension Store {
 
   private func converse(_ initial: Turn, context: String) throws {
     var turn = initial
-    guard let bot = bots.first(where: { $0.id == turn.botID }) else {
+    guard let bot = library.conversation(turn.botID) else {
       throw MantaError("Bot が見つかりません。")
     }
     let target = try agent(for: bot.id, choice: bot.main)
+    turn.choice = bot.main
     let prompt = try turn.prompt(
       bot: bot, history: history(bot.id), projects: projects(for: bot.id), context: context)
     if turn.requestID == nil {
@@ -73,6 +76,7 @@ extension Store {
       turn.requestID = try record(
         bot.id, scheduled ? "system" : "user", scheduled ? "予約実行 · " + turn.request : turn.request,
         source: turn.reply?.id, quote: turn.reply?.excerpt)
+      if let run = turn.scheduled, let origin = turn.requestID { scheduler.attachOrigin(origin, to: run) }
     }
     launch(turn, target: target, cwd: folder(bot.id), prompt: prompt)
   }
@@ -103,21 +107,27 @@ extension Store {
     library.jobs[i].log = String((library.jobs[i].log + "\n" + entry).suffix(60000))
   }
 
-  func dispatch(_ job: Job, next: String? = nil, scheduled: String? = nil) {
-    guard turns[job.id] == nil else { return }
+  func dispatch(_ input: Job, next: String? = nil, scheduled: String? = nil) {
+    guard turns[input.id] == nil else { return }
+    var prepared = input
+    if let scheduled { prepared.workID = "run/" + scheduled }
+    if prepared.botName == nil { prepared.botName = bots.first { $0.id == input.botID }?.name }
+    let job = prepared
     if let lock = worktreeCleanupLock,
       lock.job.id == job.id || lock.contains(job.project.path) || job.path.map(lock.contains) == true
     {
+      concludeReceipt(job.workID, .notStarted)
       notStarted(job.botID, scheduled: scheduled, reason: "worktree の整理が終わってから追加指示を送ってください。")
       return
     }
     guard projects(for: job.botID).contains(job.project) else {
+      concludeReceipt(job.workID, .notStarted)
       notStarted(job.botID, scheduled: scheduled, reason: unassignedProjectMessage(job.project))
       return
     }
     do {
       _ = try library.account(job.choice, for: job.botID, home: home)
-      let turn = Turn(botID: job.botID, jobID: job.id, scheduled: scheduled, session: job.session)
+      let turn = Turn(botID: job.botID, jobID: job.id, scheduled: scheduled, session: job.session, choice: job.choice)
       if let i = index(job) {
         library.jobs[i].status = "準備中"
         library.jobs[i].startedAt = Date()
@@ -147,7 +157,7 @@ extension Store {
           }
           library.jobs[i].status = "実行中"
           save()
-          let notes = try history(job.botID).memory()
+          let notes = job.chatOrigin == nil ? try history(job.botID).memory() : ""
           let continuation = worktreeContinuationContext(for: job)
           let prompt = """
             Work in your assigned directory only. Complete the requested work and verify it. Report results, remaining issues and changes in Japanese. Do not publish or push unless specifically requested.
@@ -162,6 +172,7 @@ extension Store {
         } catch { finish(job.id, failure: error.localizedDescription) }
       }
     } catch {
+      concludeReceipt(job.workID, .notStarted)
       notStarted(job.botID, scheduled: scheduled, reason: error.localizedDescription)
     }
   }
@@ -173,7 +184,7 @@ extension Store {
   func notStarted(_ id: String, scheduled: String?, reason: String) {
     let message = "未実行 · " + reason
     attempt { try record(id, "system", message) }
-    if let scheduled { report(scheduled, result: message) } else { error = message }
+    if let scheduled { report(scheduled, result: message, outcome: .notStarted) } else { error = message }
   }
 
   private struct AgentTarget {
@@ -222,7 +233,7 @@ extension Store {
     switch event {
     case .usage(let reading):
       guard let account, accounts.contains(account),
-        bots.first(where: { $0.id == turn.botID })?.allowed.contains(account.id) == true
+        library.conversation(turn.botID)?.allowed.contains(account.id) == true
       else { return }
       usage.receive(reading, accountID: account.id, botID: turn.botID, jobID: turn.jobID)
     case .session(let id):
@@ -244,12 +255,17 @@ extension Store {
       }
       pending.append(
         Approval(
-          botID: turn.botID, jobID: turn.jobID, detail: detail, options: options, reply: reply))
+          botID: turn.botID, jobID: turn.jobID, detail: detail, options: options,
+          scheduled: turn.scheduled, workID: turn.requestKey, reply: reply))
     }
   }
 
   func answer(_ approval: Approval, _ index: Int?) {
     guard let i = pending.firstIndex(where: { $0.id == approval.id }) else { return }
+    if pending[i].handoff != nil {
+      if index != 0 { returnHandoff(approval.id) }
+      return
+    }
     let item = pending.remove(at: i)
     if let job = item.proposal {
       if index == 0 {
@@ -257,7 +273,8 @@ extension Store {
       } else {
         let result = job.project.name + (index == nil ? " · 依頼を取り消しました。" : " · 依頼を拒否しました。")
         attempt { try record(job.botID, "system", result) }
-        if let runID = item.scheduled { report(runID, result: result) }
+        concludeReceipt(item.workID, .rejected)
+        if let runID = item.scheduled { report(runID, result: result, outcome: .rejected) }
       }
       return
     }
@@ -265,6 +282,17 @@ extension Store {
       !pending.contains(where: { $0.jobID == item.jobID })
     {
       library.jobs[j].status = "実行中"
+    }
+    if index != nil, let key = item.turnKey, let turn = turns[key], let choice = turn.choice {
+      let work = library.jobs.first { $0.id == item.jobID }
+      guard !turn.cancelled, (try? library.account(choice, for: turn.botID, home: home)) != nil,
+            work.map({ projects(for: turn.botID).contains($0.project) }) ?? (turn.jobID == nil)
+      else {
+        item.reply?(nil)
+        cancel(key)
+        error = "担当または権限が変わったため、操作を中断しました。"
+        return
+      }
     }
     item.reply?(index)
   }
@@ -287,13 +315,18 @@ extension Store {
       library.jobs[i].finishedAt = Date()
       if let failure { log(key, failure) }
       let result = turn.cancelled ? "作業を中断しました。" : (failure ?? turn.output)
-      if let scheduled = turn.scheduled {
-        report(
-          scheduled,
-          result: library.jobs[i].project.name + " · " + status + "\n" + result.prefix(3000))
+      let job = library.jobs[i]
+      let summary = "\(job.project.name) · \(status)\n\(result)"
+      let outcome = WorkOutcome(rawValue: status) ?? .failed
+      if let scheduled = turn.scheduled { report(scheduled, result: summary, outcome: outcome) }
+      attempt {
+        let response = try record(id, "system", summary)
+        library.jobs[i].resultMessageID = response
       }
-      let project = library.jobs[i].project
-      attempt { try record(id, "system", "\(project.name) · \(status)\n\(result.prefix(3000))") }
+      if let chat = job.chatOrigin {
+        attempt { try record(Library.chatID, "system", summary, requestID: chat) }
+      }
+      concludeReceipt(job.workID, outcome)
       let queue = library.jobs[i].queued
       library.jobs[i].queued = []
       if status == "完了", !queue.isEmpty {
@@ -304,10 +337,12 @@ extension Store {
       return
     }
     var result = "中断しました。"
+    var outcome: WorkOutcome = .completed
     do {
       if turn.cancelled || failure != nil {
         library.sessions.removeValue(forKey: id)
         if !turn.cancelled { result = failure ?? result }
+        outcome = turn.cancelled ? .interrupted : .failed
         try record(id, "system", result)
       } else {
         library.sessions[id] = turn.session
@@ -334,7 +369,7 @@ extension Store {
         var rejected = [String]()
         var proposals = [Approval]()
         for cmd in directives {
-          if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
+          if id != Library.chatID, let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
               try h.updateMemory(replacing: old, with: value, source: turn.requestID)
             } else {
@@ -348,7 +383,11 @@ extension Store {
           }
           if let path = cmd.project, let task = cmd.task {
             do {
-              proposals.append(try prepareProposal(id, path, task, cmd, scheduled: turn.scheduled))
+              if id == Library.chatID, let origin = turn.requestID {
+                proposals.append(try proposeHandoff(project: path, task: task, origin: origin))
+              } else {
+                proposals.append(try prepareProposal(id, path, task, cmd, scheduled: turn.scheduled))
+              }
             } catch { rejected.append("未実行 · " + error.localizedDescription) }
           }
         }
@@ -358,31 +397,43 @@ extension Store {
         if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
         if !result.isEmpty {
           let origin = try record(id, "assistant", result, source: source, requestID: turn.requestID)
+          let title = directives.compactMap(\.resultTitle).first
+          if turn.scheduled == nil, turn.requestID != nil, title != nil || !proposals.isEmpty,
+             let response = try h.message(origin) {
+            try keepResult(response, in: id, title: title, choice: turn.choice,
+                           outcome: proposals.isEmpty ? .completed : nil)
+          }
           for var item in proposals {
+            item.workID = turn.requestKey ?? WorkItem.key(id, origin)
             item.proposal?.originMessageID = origin
+            item.proposal?.workID = item.workID
             pending.append(item)
           }
         }
         if !rejected.isEmpty {
+          outcome = .notStarted
           let message = rejected.joined(separator: "\n")
           try record(id, "system", message)
           result = [message, result].filter { !$0.isEmpty }.joined(separator: "\n")
         }
       }
     } catch {
+      outcome = .failed
       result = error.localizedDescription
       self.error = result
     }
-    if let run = turn.scheduled { report(run, result: result) }
+    if let run = turn.scheduled { report(run, result: result, outcome: outcome) }
   }
 
-  private func report(_ run: String, result: String) {
+  private func report(_ run: String, result: String, outcome: WorkOutcome) {
+    scheduledOutcomes[run, default: []].append(outcome)
     scheduledResults[run, default: []].append(result)
     guard !pending.contains(where: { $0.scheduled == run }),
       !turns.values.contains(where: { $0.scheduled == run })
     else { return }
     let results = scheduledResults.removeValue(forKey: run) ?? []
-    scheduler.finish(run, result: results.joined(separator: "\n\n"))
+    let outcomes = scheduledOutcomes.removeValue(forKey: run) ?? []
+    scheduler.finish(run, result: results.joined(separator: "\n\n"), outcome: .combined(outcomes))
   }
 
   private func prepareProposal(
@@ -394,7 +445,7 @@ extension Store {
     guard let project = projects(for: id).first(where: { $0.path == path }) else {
       throw MantaError("この Bot の作業先ではありません。\(path)")
     }
-    var choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
+    var choice = bot.workerChoice
     if let account = cmd.account, account != choice.accountID {
       choice = Choice(accountID: account)
     }
