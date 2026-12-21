@@ -99,9 +99,6 @@ struct AccountSettings: View {
       }
       Hairline().padding(.vertical, 22)
     }
-    Text("この Mac のアカウント").font(display.ui(17, .bold))
-      .accessibilityAddTraits(.isHeader).frame(minHeight: 34)
-      .padding(.bottom, 16)
     RegisterAccount { account in added = account }
     if !store.accounts.isEmpty {
       Hairline().padding(.top, 27).padding(.bottom, 18)
@@ -158,20 +155,32 @@ struct RegisterAccount: View {
   @EnvironmentObject private var store: Store
   var compact = false
   let added: (Account) -> Void
-  @State private var scanning = false
+  @State private var reload = 0
+  @State private var scanning = true
   @State private var result: CLIAccounts?
   @State private var details = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 10) {
-        Text("CLI の認証を使います。設定と会話は Manta 専用です。")
-          .layoutPriority(1)
-          .font(display.ui(13)).foregroundStyle(Color.mantaMuted).fixedSize(horizontal: false, vertical: true)
+        if compact {
+          Text("利用可能なアカウント").font(display.ui(13, .semibold))
+        } else {
+          Text("利用可能なアカウント").font(display.ui(17, .bold))
+            .accessibilityAddTraits(.isHeader)
+        }
         Spacer(minLength: 0)
-        if scanning { ProgressView().controlSize(.small) }
-        Button(result == nil ? "Mac を検索" : "再検索") { scanning = true }
-          .buttonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
+        if scanning {
+          ProgressView().controlSize(.small).accessibilityLabel("アカウントを確認中")
+        }
+        Button { reload += 1 } label: {
+          Label("再読み込み", systemImage: "arrow.clockwise")
+        }
+        .buttonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
+      }.frame(minHeight: 34)
+      if !compact {
+        Text("CLI の認証を使います。設定と会話は Manta 専用です。")
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
       }
       if let result {
         let available = result.links.filter { link in
@@ -189,34 +198,31 @@ struct RegisterAccount: View {
           DisclosureGroup("検出できなかった CLI（\(result.unavailable.count)）", isExpanded: $details) {
             VStack(alignment: .leading, spacing: 5) {
               ForEach(result.unavailable, id: \.self) { issue in Text(issue) }
-              Text("普段使う CLI でログインを確認し、再検索してください。")
+              Text("普段使う CLI でログインを確認し、「再読み込み」を押してください。")
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 5)
           }.font(display.ui(12)).foregroundStyle(Color.mantaMuted)
         }
-      } else if !scanning {
-        Text("Codex、Claude Code、Antigravity、OpenCode Go のログイン状態を確認します。")
-          .font(display.ui(12)).foregroundStyle(Color.mantaMuted).fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text("ログイン済みのアカウントを確認しています…")
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
       }
     }
-    .task(id: scanning) {
-      guard scanning else { return }
-      #if !MANTA_PREVIEW
-      let scan = await Task.detached(priority: .userInitiated) { CLIAccounts.scan() }.value
-      guard !Task.isCancelled else { return }
-      result = scan
-      #endif
-      scanning = false
-    }
-    #if MANTA_PREVIEW
-    .onAppear {
+    .task(id: reload) {
+      scanning = true
+      #if MANTA_PREVIEW
       result = CLIAccounts(links: [
         CLILink(provider: .codex, directory: URL(fileURLWithPath: "/example/.codex"),
                 subject: "1", label: "work@example.com"),
         CLILink(provider: .claude, directory: URL(fileURLWithPath: "/example/.claude"),
                 subject: "2", label: "personal@example.com"),
       ], unavailable: ["Antigravity の CLI が見つかりません。"])
+      #else
+      let scan = await CLIAccounts.detect()
+      guard !Task.isCancelled else { return }
+      result = scan
+      #endif
+      scanning = false
     }
-    #endif
   }
 
   private func rows(_ links: [CLILink]) -> some View {

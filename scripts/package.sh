@@ -27,8 +27,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>Manta.icns</string>
   <key>CFBundleIdentifier</key><string>com.ekeminusyou.manta</string>
   <key>CFBundleExecutable</key><string>Manta</string>
-  <key>CFBundleVersion</key><string>15</string>
-  <key>CFBundleShortVersionString</key><string>0.8.2</string>
+  <key>CFBundleVersion</key><string>16</string>
+  <key>CFBundleShortVersionString</key><string>0.8.3</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleDevelopmentRegion</key><string>ja</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>

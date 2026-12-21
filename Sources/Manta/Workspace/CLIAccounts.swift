@@ -4,17 +4,23 @@ struct CLIAccounts {
   var links: [CLILink] = []
   var unavailable: [String] = []
 
+  static func detect() async -> Self {
+    scan()
+  }
+
   static func scan(home: URL = FileManager.default.homeDirectoryForCurrentUser,
                    environment: [String: String] = ProcessInfo.processInfo.environment,
                    executable: (Provider) -> URL? = Workspace.executable) -> Self {
     var result = Self()
     for provider in Provider.allCases {
+      if Task.isCancelled { break }
       guard let binary = executable(provider) else {
         result.unavailable.append(provider.title + " の CLI が見つかりません。")
         continue
       }
       let sources = directories(provider, home: home, environment: environment)
       for directory in sources {
+        if Task.isCancelled { break }
         guard let identity = try? CLILink.discover(provider, directory: directory, executable: binary),
           !result.links.contains(where: { $0.provider == provider && $0.subject == identity.subject })
         else { continue }
