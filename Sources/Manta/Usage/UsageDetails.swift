@@ -6,6 +6,8 @@ struct UsageDetails: View {
   @Environment(\.dismiss) private var dismiss
   @ObservedObject var usage: UsageStore
   @State var accountID: String
+  @State private var console: CLILink?
+  @State private var linkError: String?
 
   var body: some View {
     let accounts = store.usageAccounts
@@ -43,7 +45,23 @@ struct UsageDetails: View {
         .padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 16)
         ScrollView {
           VStack(alignment: .leading, spacing: summary.groups.count > 1 ? 12 : 20) {
-            limits(summary)
+            if summary.problem != nil, store.canReplaceLegacyGo(account), let console, let bot = store.bot {
+              VStack(alignment: .leading, spacing: 9) {
+                Text("旧設定で使用量を取得できません。").foregroundStyle(Color.mantaWarning)
+                Text(verbatim: console.label).font(display.ui(14, .semibold))
+                Text("この Bot の Go 利用許可を上のログインに切り替え、OpenCode と設定・履歴を共有します。")
+                  .foregroundStyle(Color.mantaMuted).fixedSize(horizontal: false, vertical: true)
+                Button("\(bot.name) でこのログインを使う") {
+                  do {
+                    try store.replaceLegacyGo(account, for: bot.id, with: console)
+                    dismiss()
+                  } catch { linkError = error.localizedDescription }
+                }.buttonStyle(.manta(.primary))
+                if let linkError { Text(linkError).foregroundStyle(Color.mantaWarning) }
+              }.font(display.ui(13))
+            } else {
+              limits(summary)
+            }
             if let turn = summary.turn {
               Hairline()
               metrics(turn)
@@ -74,6 +92,18 @@ struct UsageDetails: View {
           }
         }.buttonStyle(.manta(.link)).padding(.horizontal, 16).frame(height: 56)
       }
+      .task(id: account.id) {
+        console = nil
+        linkError = nil
+        guard account.provider == .go, account.link == nil else { return }
+        #if MANTA_PREVIEW
+        console = CLILink(provider: .go, directory: URL(fileURLWithPath: "/example"),
+                          subject: "console:demo", label: "work@example.com · Studio")
+        #else
+        let result = await Task.detached(priority: .utility) { CLIAccounts.openCodeConsole() }.value
+        if !Task.isCancelled { console = result }
+        #endif
+      }
       .monospacedDigit()
       .frame(width: 400, height: height(summary))
       .background(Color.mantaSurface)
@@ -81,6 +111,9 @@ struct UsageDetails: View {
   }
 
   private func height(_ summary: UsageSummary) -> CGFloat {
+    if summary.problem != nil, console != nil, store.canReplaceLegacyGo(summary.account) {
+      return summary.turn == nil ? 366 : 452
+    }
     if summary.groups.count > 1 { return 456 }
     if summary.turn != nil { return 452 }
     let count = summary.groups.first?.windows.count ?? 0

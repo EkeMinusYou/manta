@@ -576,6 +576,11 @@ enum Preview {
       dark: true)
     store.library.bots[0].allowed = [work.id, agy.id, go.id, personal.id]
     store.library.bots[0].worker.accountID = personal.id
+    if let ticket = store.usage.begin(go.id, force: true) {
+      store.usage.finish(go.id, ticket: ticket, result: .failure(MantaError("使用枠を確認してください。")))
+    }
+    try render(UsageDetails(usage: store.usage, accountID: go.id), store, "usage-go-link", 400, 366, dark: true)
+    store.usage.clear(go.id)
     store.usage.receive(
       UsageReading(windows: [
         UsageWindow(id: "hour", label: "5時間", usedPercent: 0),

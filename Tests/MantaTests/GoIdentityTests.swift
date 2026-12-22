@@ -83,7 +83,7 @@ struct GoIdentityTests {
         }
     }
 
-    @Test func sharesOnlyTheSelectedConsoleAccountAndOrganization() throws {
+    @MainActor @Test func sharesOnlyTheSelectedConsoleAccountAndOrganization() throws {
         let fixture = try Fixture(export: "[]")
         defer { fixture.remove() }
         var db: OpaquePointer?
@@ -116,6 +116,28 @@ struct GoIdentityTests {
                                                 withIntermediateDirectories: true)
         let usage = try QuotaReader.read(account, home: fixture.root, executable: fixture.executable)
         #expect(usage.windows.first?.usedPercent == 42)
+        let store = Store(home: fixture.destination, executable: { _ in nil })
+        let legacy = Account(provider: .go, name: "legacy")
+        store.addAccount(legacy)
+        let bot = try #require(store.mainBot)
+        store.navigate(.chat)
+        try #require(store.setChatChoice(legacy.chatDefault))
+        #expect(!store.canReplaceLegacyGo(legacy))
+        let primary = Account(provider: .codex, name: "default")
+        store.addAccount(primary)
+        try #require(store.setChatChoice(primary.chatDefault))
+        var configured = try #require(store.mainBot)
+        configured.worker = primary.chatDefault
+        configured.allowed = [primary.id, legacy.id]
+        try #require(store.saveBot(configured))
+        #expect(throws: MantaError.self) {
+            try store.replaceLegacyGo(legacy, for: "wrong-bot", with: link)
+        }
+        try store.replaceLegacyGo(legacy, for: bot.id, with: link)
+        #expect(store.mainBot?.main == primary.chatDefault)
+        #expect(store.mainBot?.worker == primary.chatDefault)
+        #expect(store.usageAccounts.map(\.link) == [nil, link])
+        #expect(store.accounts.contains(legacy))
         func update(_ sql: String) throws {
             try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
         }

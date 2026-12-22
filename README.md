@@ -171,6 +171,8 @@ Git ではワーカーごとに専用の worktree を作ります。通常のフ
 | [Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/#checking-usage-from-your-shell) | モデルグループ別の5時間・週間などの枠。1.5.22 以降で Google アカウントのログインが必要。Gemini API キーでの利用は対象外 |
 | [OpenCode Go](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/usage-limits.ts) | OpenCode Console にログインしている Go プランの5時間・週間・月間の枠 |
 
+旧設定の OpenCode Go で取得に失敗したら、下部の「使用量」で OpenCode Go を選び、メールアドレスと組織を確認して「このログインを使う」を押します。現在の Bot の利用許可だけが切り替わります。会話やワーカーで使用中のアカウント、仕事や予約に紐付いたアカウントは「設定」から変更してください。
+
 Claude Code と API キー連携の OpenCode Go を除き、Manta が手前にある間、約5分ごととリセット後に自動で確認します。右端の更新ボタンでも取得できます。取得に失敗したときは、期限内の値に「前回の値」と表示します。未取得の枠は 0% として扱いません。
 
 使用枠はアカウント単位です。「直近のトークン」は Bot とアカウントの組み合わせごとに、入力・出力、キャッシュ、コンテキストのうち通知された項目を表示します。これらの表示用データは Manta の終了時に破棄します。

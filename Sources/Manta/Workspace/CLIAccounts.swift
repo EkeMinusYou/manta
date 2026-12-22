@@ -4,6 +4,13 @@ struct CLIAccounts {
   var links: [CLILink] = []
   var unavailable: [String] = []
 
+  static func openCodeConsole() -> CLILink? {
+    let paths = directories(.go, home: FileManager.default.homeDirectoryForCurrentUser,
+                            environment: ProcessInfo.processInfo.environment)
+    guard let directory = paths.first, let login = GoIdentity.consoleIdentity(directory: directory) else { return nil }
+    return CLILink(provider: .go, directory: directory, subject: login.subject, label: login.label)
+  }
+
   static func detect() async -> Self {
     scan()
   }
