@@ -55,12 +55,18 @@ struct DeskSidebar: View {
             navigation(.today).id(DeskPage.today)
             navigation(.requests)
             navigation(.schedules)
-            rule
-            navigation(.reviews, count: hub.count(hub.reviews.count, for: [.github, .gitea]))
-            ForEach(hub.reviews.prefix(reviewLimit)) { review in reviewLink(review) }
             navigation(.approvals, count: String(store.pending.count), warning: !store.pending.isEmpty)
-            navigation(.replies, count: hub.count(hub.mentions.count, for: [.slack]))
-            navigation(.waiting, count: hub.count(hub.preferences.watching.count, for: [.slack]))
+            let reviews = !hub.connections(for: [.github, .gitea]).isEmpty
+            let slack = !hub.connections(for: [.slack]).isEmpty
+            if reviews || slack { rule }
+            if reviews {
+              navigation(.reviews, count: hub.count(hub.reviews.count, for: [.github, .gitea]))
+              ForEach(hub.reviews.prefix(reviewLimit)) { review in reviewLink(review) }
+            }
+            if slack {
+              navigation(.replies, count: hub.count(hub.mentions.count, for: [.slack]))
+              navigation(.waiting, count: hub.count(hub.preferences.watching.count, for: [.slack]))
+            }
             rule
             HStack {
               Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)

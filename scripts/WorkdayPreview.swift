@@ -35,6 +35,8 @@ extension Preview {
     store.library.bots += [dev, mina, sora]
     store.library.projects = [web, api]
     store.setChatChoice(personal.chatDefault)
+    try screen("ready", .today)
+    try render(ContentView(), store, "desk-ready-wide", 1920, 1080, dark: true)
     let now = Date()
     let day = Calendar.current.startOfDay(for: now)
     func time(_ hour: Int, _ minute: Int = 0) -> Date {
@@ -80,6 +82,10 @@ extension Preview {
       InboxItem(id: "one", connectionID: calendar.id, kind: .event, scope: "仕事用",
                 title: "1 on 1　佐藤さん", detail: "会議室 3", date: time(16), end: time(16,30))
     ]
+    store.services.preview([gitea], items, at: now)
+    try screen("gitea-only", .today)
+    store.services.preview([slack], items, at: now)
+    try screen("slack-only", .today)
     store.services.preview([github, gitea, calendar, slack], items, at: now)
     store.services.track(watch, true)
     let memo = try store.record(mina.id, "user", "レポートで分からない件数は未確認と書いてね。")

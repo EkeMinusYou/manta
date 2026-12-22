@@ -20,7 +20,7 @@ struct PersonalConversation: View {
       TodayOverview(hasInspector: hasInspector)
     }
     if let bot = store.mainBot {
-      if store.page == .today {
+      if store.page == .today && !overview {
         HStack {
           ChatBotIdentity(bot: bot)
           Spacer(minLength: 0)

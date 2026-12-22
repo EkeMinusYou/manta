@@ -44,6 +44,10 @@ struct DeskHeader: View {
     case .today:
       if store.todayChatVisible {
         Button("進行中の仕事へ") { store.todayChatVisible = false }.buttonStyle(.manta(.link))
+      } else if store.focusedApproval == nil && (!store.messages.isEmpty || !store.draft.isEmpty || !store.draftImages.isEmpty) {
+        Button { store.navigate(.chat) } label: {
+          Label("チャットを開く", systemImage: "bubble.left")
+        }.buttonStyle(PanelButton()).help("メインチャットを開く")
       }
       if let bot = store.mainBot { ChatMemoryButton(bot: bot).id(bot.id) }
       TimelineView(.everyMinute) { clock in
