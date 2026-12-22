@@ -5,29 +5,52 @@ import SQLite3
 enum GoIdentity {
     private static let integrationID = "opencode-go"
 
-    static func hasConsoleLogin(directory: URL) -> Bool {
-        guard let file = try? database(in: directory) else { return false }
+    static func consoleIdentity(directory: URL) -> (subject: String, label: String)? {
+        guard let file = try? database(in: directory) else { return nil }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        guard let parent = realpath(file.deletingLastPathComponent().path, nil) else { return false }
+        guard let parent = realpath(file.deletingLastPathComponent().path, nil) else { return nil }
         defer { free(parent) }
         let path = URL(fileURLWithPath: String(cString: parent)).appendingPathComponent(file.lastPathComponent)
         guard sqlite3_open_v2(path.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK else {
-            return false
+            return nil
         }
         let query = """
-            SELECT 1 FROM credential
-            WHERE integration_id = 'opencode' AND active = 1
-              AND json_extract(value, '$.type') = 'oauth'
-            LIMIT 1
+            SELECT integration_id, json_extract(value, '$.type'), json_extract(value, '$.metadata.server'),
+                   json_extract(value, '$.metadata.accountID'), json_extract(value, '$.metadata.orgID'),
+                   json_extract(value, '$.metadata.email'), json_extract(value, '$.metadata.orgName'),
+                   length(json_extract(value, '$.access')) > 0 AND length(json_extract(value, '$.refresh')) > 0
+            FROM credential WHERE integration_id IN ('opencode', 'opencode-go') AND active = 1
             """
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return false }
-        return sqlite3_step(statement) == SQLITE_ROW
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        func field(_ index: Int32) -> String? {
+            guard sqlite3_column_type(statement, index) == SQLITE_TEXT,
+                  let bytes = sqlite3_column_text(statement, index) else { return nil }
+            let value = String(cString: bytes)
+            guard !value.isEmpty, value.utf8.count == sqlite3_column_bytes(statement, index),
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            return value
+        }
+        guard field(0) == "opencode", field(1) == "oauth", field(2) == "https://opencode.ai/console",
+              let account = field(3), let org = field(4), let email = field(5), email.contains("@"),
+              sqlite3_column_int(statement, 7) == 1 else { return nil }
+        let label = email + " · " + (field(6) ?? org)
+        guard sqlite3_step(statement) == SQLITE_DONE else { return nil }
+        let fingerprint = SHA256.hash(data: Data((account + "\n" + org).utf8)).hexString
+        return ("console:" + fingerprint, label)
+    }
+
+    static func verifyConsole(directory: URL, subject: String) throws {
+        guard consoleIdentity(directory: directory)?.subject == subject else {
+            throw MantaError("OpenCode で登録時と同じアカウントと組織を選択してください。")
+        }
     }
 
     static func discover(directory: URL, executable: URL) throws -> (subject: String, label: String) {
+        if let login = consoleIdentity(directory: directory) { return login }
         let credential = try selectedKey(directory: directory, executable: executable)
         return (credential.subject, credential.label)
     }
@@ -35,6 +58,16 @@ enum GoIdentity {
     static func configure(
         directory: URL, executable: URL, subject: String, environment: inout [String: String]
     ) throws {
+        if subject.hasPrefix("console:") {
+            try verifyConsole(directory: directory, subject: subject)
+            environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+            environment["XDG_DATA_HOME"] = directory.path
+            environment["OPENCODE_DB"] = directory.appendingPathComponent("opencode/opencode.db").path
+            for key in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+                environment[key] = ProcessInfo.processInfo.environment[key].flatMap { $0.hasPrefix("/") ? $0 : nil }
+            }
+            return
+        }
         let credential = try selectedKey(directory: directory, executable: executable)
         guard credential.subject == subject else {
             throw WorkspaceError("OpenCode Go の選択中の認証が登録時から変わりました。")

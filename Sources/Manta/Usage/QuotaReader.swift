@@ -4,7 +4,7 @@ import Foundation
 enum QuotaReader {
   static func read(_ account: Account, home: URL, executable: URL) throws -> UsageReading {
     guard account.provider != .claude else { return UsageReading() }
-    if account.provider == .go, account.link != nil {
+    if account.provider == .go, let link = account.link, !link.sharesOpenCode {
       throw MantaError("OpenCode Go の API キー連携では使用枠を取得できません。")
     }
     let directory = try accountDirectory(account, home: home)
@@ -55,9 +55,11 @@ enum QuotaReader {
       }
       return try agy(try output(command(["usage", "--json"]), timeout: 15))
     case .go:
-      return try go(
+      let reading = try go(
         try output(
           command(["api", "--standalone", "GET", "/api/experimental/usage/limits"]), timeout: 20))
+      try account.link?.verifyOpenCode()
+      return reading
     case .claude:
       return UsageReading()
     }

@@ -59,7 +59,7 @@ enum Preview {
       UsageDetails(usage: store.usage, accountID: personal.id), store, "usage-detail", 400, 452)
     try render(NewBotView(), store, "new-bot", 500, 390)
     try render(NewBotView(name: "ヤッチョ", accountID: personal.id), store, "new-bot-filled", 500, 390)
-    try render(RegisterAccount(added: { _ in }).padding(20), store, "account-discovery", 565, 280)
+    try render(RegisterAccount(added: { _ in }).padding(20), store, "account-discovery", 565, 370)
     try render(
       FontList(placeholder: "システム等幅", name: .constant("Menlo"), monospaced: true), store, "fonts",
       315, 336)

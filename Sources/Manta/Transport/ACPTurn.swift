@@ -24,7 +24,8 @@ final class ACPTurn {
         self.provider = provider
     }
 
-    func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = []) throws {
+    func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = [],
+             link: CLILink? = nil) throws {
         let response = try wire.rpc("initialize", [
             "protocolVersion": 1,
             "clientCapabilities": [:],
@@ -83,6 +84,7 @@ final class ACPTurn {
             if !choice.mode.isEmpty { try setAgyMode(choice.mode, opened: opened) }
         }
 
+        try link?.verifyOpenCode()
         receivingTurn = true
         wire.cancelWith(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionID]])
         let result = try wire.rpc("session/prompt", [

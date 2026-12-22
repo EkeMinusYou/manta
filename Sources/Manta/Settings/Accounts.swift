@@ -141,7 +141,7 @@ struct AccountSettings: View {
       if store.executable(account.provider) == nil {
         Label("CLI がありません", systemImage: "exclamationmark.circle").foregroundStyle(Color.mantaWarning)
       } else if let link = account.link {
-        Label("CLI 連携", systemImage: "link").foregroundStyle(display.accent.ink)
+        Label(link.sharesOpenCode ? "設定・履歴を共有" : "CLI 連携", systemImage: "link").foregroundStyle(display.accent.ink)
           .help(link.directory.path)
       } else {
         Text("既存の設定").foregroundStyle(Color.mantaMuted)
@@ -179,7 +179,7 @@ struct RegisterAccount: View {
         .buttonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
       }.frame(minHeight: 34)
       if !compact {
-        Text("CLI の認証を使います。設定と会話は Manta 専用です。")
+        Text("普段使っている CLI のログインを利用します。")
           .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
       }
       if let result {
@@ -190,19 +190,9 @@ struct RegisterAccount: View {
           Text(result.links.isEmpty ? "追加できるアカウントが見つかりません。" : "検出したアカウントはすべて登録済みです。")
             .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
         } else if compact {
-          ScrollView { rows(available) }.frame(height: min(126, CGFloat(available.count) * 63))
+          ScrollView { rows(available) }.frame(height: min(139, CGFloat(available.count) * 63 + (available.contains(where: \.sharesOpenCode) ? 13 : 0)))
         } else {
           rows(available)
-        }
-        if result.consoleOnly {
-          HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "info.circle").foregroundStyle(Color.mantaMuted)
-            VStack(alignment: .leading, spacing: 4) {
-              Text("OpenCode Console のログインを検出しました").font(display.ui(13, .semibold))
-              Text("OpenCode で Go 用 API キーを登録し、「再読み込み」を押してください。")
-                .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
-            }
-          }.fixedSize(horizontal: false, vertical: true)
         }
         if !result.unavailable.isEmpty {
           DisclosureGroup("検出できなかった CLI（\(result.unavailable.count)）", isExpanded: $details) {
@@ -225,7 +215,9 @@ struct RegisterAccount: View {
                 subject: "1", label: "work@example.com"),
         CLILink(provider: .claude, directory: URL(fileURLWithPath: "/example/.claude"),
                 subject: "2", label: "personal@example.com"),
-      ], unavailable: ["Antigravity の CLI が見つかりません。"], consoleOnly: true)
+        CLILink(provider: .go, directory: URL(fileURLWithPath: "/example/.local/share"),
+                subject: "console:3", label: "work@example.com · Studio"),
+      ], unavailable: ["Antigravity の CLI が見つかりません。"])
       #else
       let scan = await CLIAccounts.detect()
       guard !Task.isCancelled else { return }
@@ -244,6 +236,9 @@ struct RegisterAccount: View {
             Text(link.provider.title).font(display.ui(14, .semibold))
             Text(verbatim: link.label).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
               .lineLimit(1).truncationMode(.middle)
+            if link.sharesOpenCode {
+              Text("OpenCode と設定・履歴を共有").font(display.ui(12)).foregroundStyle(display.accent.ink)
+            }
           }.help(link.label + "\n" + link.directory.path)
           Spacer(minLength: 0)
           Button("追加") {
@@ -252,7 +247,7 @@ struct RegisterAccount: View {
             if store.accounts.contains(account) { added(account) }
           }.buttonStyle(.manta(.secondary, width: 76)).disabled(scanning)
             .accessibilityLabel(link.label + " を追加")
-        }.frame(height: 63)
+        }.frame(height: link.sharesOpenCode ? 76 : 63)
       }
     }
   }

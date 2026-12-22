@@ -176,7 +176,7 @@ final class AgentRun: @unchecked Sendable {
                 try ClaudeTurn(wire: connection, emit: event).run(prompt: prompt, images: promptImages)
             case .agy, .go:
                 try ACPTurn(wire: connection, emit: event, provider: account.provider)
-                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages)
+                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages, link: account.link)
             }
         } catch {
             if state.withLock({ cancellationRequested }) { throw CancellationError() }

@@ -83,7 +83,7 @@ struct GoIdentityTests {
         }
     }
 
-    @Test func detectsOnlyActiveConsoleOAuthWithoutOfferingItAsAGoKey() throws {
+    @Test func sharesOnlyTheSelectedConsoleAccountAndOrganization() throws {
         let fixture = try Fixture(export: "[]")
         defer { fixture.remove() }
         var db: OpaquePointer?
@@ -92,18 +92,46 @@ struct GoIdentityTests {
         try #require(sqlite3_open(file.path, &db) == SQLITE_OK)
         let setup = """
             CREATE TABLE credential(integration_id TEXT, active INTEGER, value TEXT);
-            INSERT INTO credential VALUES ('opencode',0,'{"type":"oauth"}'),
-              ('other',1,'{"type":"oauth"}'), ('opencode',1,'{"type":"key"}');
+            INSERT INTO credential VALUES ('opencode',0,'{"type":"oauth","access":"sample","refresh":"fake",
+              "metadata":{"server":"https://opencode.ai/console","accountID":"user-1","orgID":"org-1",
+              "email":"go@example.com","orgName":"Studio"}}'), ('other',1,'{"type":"oauth"}');
             """
         try #require(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
-        #expect(!GoIdentity.hasConsoleLogin(directory: fixture.source))
+        #expect(GoIdentity.consoleIdentity(directory: fixture.source) == nil)
         try #require(sqlite3_exec(db, "UPDATE credential SET active=1", nil, nil, nil) == SQLITE_OK)
         let result = CLIAccounts.scan(home: fixture.root, environment: ["XDG_DATA_HOME": fixture.source.path]) {
             $0 == .go ? fixture.executable : nil
         }
-        #expect(result.consoleOnly)
-        #expect(result.links.isEmpty)
-        #expect(!result.unavailable.contains { $0.contains("OpenCode") })
+        let link = try #require(result.links.first)
+        #expect(link.sharesOpenCode)
+        #expect(link.label == "go@example.com · Studio")
+        #expect(!String(decoding: try JSONEncoder().encode(link), as: UTF8.self).contains("sample"))
+        var environment = AgentRun.environment(link.account(), home: fixture.destination)
+        try link.configure(.go, executable: fixture.executable, environment: &environment)
+        #expect(environment["OPENCODE_DB"] == file.path)
+        #expect(environment["XDG_DATA_HOME"] == fixture.source.path)
+        #expect(environment["OPENCODE_API_KEY"] == nil)
+        let account = link.account()
+        try FileManager.default.createDirectory(at: AgentRun.accountDirectory(account, home: fixture.root),
+                                                withIntermediateDirectories: true)
+        let usage = try QuotaReader.read(account, home: fixture.root, executable: fixture.executable)
+        #expect(usage.windows.first?.usedPercent == 42)
+        func update(_ sql: String) throws {
+            try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        try update("UPDATE credential SET value=replace(value,'sample','rotated')")
+        try link.verifyOpenCode()
+        try update("INSERT INTO credential VALUES ('opencode-go',1,'{}')")
+        #expect(throws: MantaError.self) { try link.verifyOpenCode() }
+        try update("DELETE FROM credential WHERE integration_id='opencode-go'")
+        try update("UPDATE credential SET value=replace(value,'org-1','org-2')")
+        #expect(throws: MantaError.self) {
+            try link.configure(.go, executable: fixture.executable, environment: &environment)
+        }
+        try update("UPDATE credential SET value=replace(replace(value,'org-2','org-1'),'user-1','user-2')")
+        #expect(throws: MantaError.self) { try link.verifyOpenCode() }
+        try update("UPDATE credential SET active=0")
+        #expect(throws: MantaError.self) { try link.verifyOpenCode() }
     }
 
     private struct Fixture {
@@ -121,6 +149,12 @@ struct GoIdentityTests {
             try Self.createDatabase(in: source)
             let script = #"""
                 #!/bin/sh
+                if [ "$*" = 'api --standalone GET /api/experimental/usage/limits' ]; then
+                    [ "$OPENCODE_DB" = "$XDG_DATA_HOME/opencode/opencode.db" ] || exit 2
+                    [ -z "$OPENCODE_API_KEY" ] || exit 2
+                    echo '{"data":{"go":{"rolling":{"percent":42}}}}'
+                    exit 0
+                fi
                 [ "$HOME" -ef "$PWD" ] && [ "$XDG_DATA_HOME" = "$HOME/data" ] || exit 2
                 [ -z "$OPENCODE_API_KEY" ] && [ -z "$OPENCODE_GO_API_KEY" ] || exit 2
                 case "$*" in

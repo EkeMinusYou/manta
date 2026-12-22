@@ -9,6 +9,12 @@ struct CLILink: Codable, Hashable, Sendable {
 
   static let changed = MantaError("CLI の認証が変更されたか、期限が切れました。元のアカウントでログインし直してください。")
 
+  var sharesOpenCode: Bool { provider == .go && subject.hasPrefix("console:") }
+
+  func verifyOpenCode() throws {
+    if sharesOpenCode { try GoIdentity.verifyConsole(directory: directory, subject: subject) }
+  }
+
   func account() -> Account {
     Account(provider: provider, name: "cli-" + UUID().uuidString.lowercased(), link: self)
   }
