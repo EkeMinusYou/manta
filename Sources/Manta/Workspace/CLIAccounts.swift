@@ -4,6 +4,8 @@ struct CLIAccounts {
   var links: [CLILink] = []
   var unavailable: [String] = []
 
+  var consoleOnly = false
+
   static func detect() async -> Self {
     scan()
   }
@@ -31,7 +33,11 @@ struct CLIAccounts {
         case .codex: result.unavailable.append("Codex で有効な ChatGPT ログインを確認できません。")
         case .claude: result.unavailable.append("Claude Code でメールアドレスと組織を確認できません。")
         case .agy: result.unavailable.append("Antigravity でログイン中のメールアドレスを確認できません。")
-        case .go: result.unavailable.append("OpenCode Go の有効な API キーを確認できません。")
+        case .go:
+          result.consoleOnly = sources.contains { GoIdentity.hasConsoleLogin(directory: $0) }
+          if !result.consoleOnly {
+            result.unavailable.append("OpenCode Go の有効な API キーを確認できません。")
+          }
         }
       }
     }

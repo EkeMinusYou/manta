@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 
 @testable import Manta
@@ -80,6 +81,29 @@ struct GoIdentityTests {
                 #expect(!error.localizedDescription.contains(fakeKey))
             }
         }
+    }
+
+    @Test func detectsOnlyActiveConsoleOAuthWithoutOfferingItAsAGoKey() throws {
+        let fixture = try Fixture(export: "[]")
+        defer { fixture.remove() }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        let file = fixture.source.appendingPathComponent("opencode/opencode.db")
+        try #require(sqlite3_open(file.path, &db) == SQLITE_OK)
+        let setup = """
+            CREATE TABLE credential(integration_id TEXT, active INTEGER, value TEXT);
+            INSERT INTO credential VALUES ('opencode',0,'{"type":"oauth"}'),
+              ('other',1,'{"type":"oauth"}'), ('opencode',1,'{"type":"key"}');
+            """
+        try #require(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
+        #expect(!GoIdentity.hasConsoleLogin(directory: fixture.source))
+        try #require(sqlite3_exec(db, "UPDATE credential SET active=1", nil, nil, nil) == SQLITE_OK)
+        let result = CLIAccounts.scan(home: fixture.root, environment: ["XDG_DATA_HOME": fixture.source.path]) {
+            $0 == .go ? fixture.executable : nil
+        }
+        #expect(result.consoleOnly)
+        #expect(result.links.isEmpty)
+        #expect(!result.unavailable.contains { $0.contains("OpenCode") })
     }
 
     private struct Fixture {

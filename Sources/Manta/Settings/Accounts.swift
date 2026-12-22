@@ -194,6 +194,16 @@ struct RegisterAccount: View {
         } else {
           rows(available)
         }
+        if result.consoleOnly {
+          HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle").foregroundStyle(Color.mantaMuted)
+            VStack(alignment: .leading, spacing: 4) {
+              Text("OpenCode Console のログインを検出しました").font(display.ui(13, .semibold))
+              Text("OpenCode で Go 用 API キーを登録し、「再読み込み」を押してください。")
+                .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+            }
+          }.fixedSize(horizontal: false, vertical: true)
+        }
         if !result.unavailable.isEmpty {
           DisclosureGroup("検出できなかった CLI（\(result.unavailable.count)）", isExpanded: $details) {
             VStack(alignment: .leading, spacing: 5) {
@@ -215,7 +225,7 @@ struct RegisterAccount: View {
                 subject: "1", label: "work@example.com"),
         CLILink(provider: .claude, directory: URL(fileURLWithPath: "/example/.claude"),
                 subject: "2", label: "personal@example.com"),
-      ], unavailable: ["Antigravity の CLI が見つかりません。"])
+      ], unavailable: ["Antigravity の CLI が見つかりません。"], consoleOnly: true)
       #else
       let scan = await CLIAccounts.detect()
       guard !Task.isCancelled else { return }

@@ -1,8 +1,31 @@
 import CryptoKit
 import Foundation
+import SQLite3
 
 enum GoIdentity {
     private static let integrationID = "opencode-go"
+
+    static func hasConsoleLogin(directory: URL) -> Bool {
+        guard let file = try? database(in: directory) else { return false }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard let parent = realpath(file.deletingLastPathComponent().path, nil) else { return false }
+        defer { free(parent) }
+        let path = URL(fileURLWithPath: String(cString: parent)).appendingPathComponent(file.lastPathComponent)
+        guard sqlite3_open_v2(path.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK else {
+            return false
+        }
+        let query = """
+            SELECT 1 FROM credential
+            WHERE integration_id = 'opencode' AND active = 1
+              AND json_extract(value, '$.type') = 'oauth'
+            LIMIT 1
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return false }
+        return sqlite3_step(statement) == SQLITE_ROW
+    }
 
     static func discover(directory: URL, executable: URL) throws -> (subject: String, label: String) {
         let credential = try selectedKey(directory: directory, executable: executable)

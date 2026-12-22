@@ -56,7 +56,7 @@ Git プロジェクトでワーカーを使うには Git と [Worktrunk](https:/
 | Codex | 有効な ChatGPT ログインが `auth.json` にある場合に対応します。外部認証に対応する app-server に実行中だけ渡します。認証の更新は元の CLI が行います。Keychain のみの保存や API キーは対象外です。 |
 | Claude Code | `auth status --json` でメールと組織を確認し、認証元と設定先を分けられる場合に利用できます。CLI のバージョンによっては利用できません。 |
 | Antigravity | `agy login --status` でログイン中のメールを確認できる場合に限ります。ログインの有無しか返さない場合は追加できません。 |
-| OpenCode Go | 既定の OpenCode v2 データベースで有効な Go API キーに対応します。Console OAuth と使用枠の取得は対象外です。実行時の環境変数は CLI から起動されるシェルにも引き継がれる場合があります。 |
+| OpenCode Go | 既定の OpenCode v2 データベースで有効な Go API キーに対応します。Console OAuth はログインの検出のみで、会話への利用と使用枠の取得には対応していません。実行時の環境変数は CLI から起動されるシェルにも引き継がれる場合があります。 |
 
 Codex と Claude Code は標準の設定先、Manta の起動環境にある `CODEX_HOME` と `CLAUDE_CONFIG_DIR`、`~/.config/codex-work` や `~/.config/claude.private` なども確認します。既存の Manta アカウントは「既存の設定」として残ります。新しく追加したアカウントを使用するには、Bot の利用許可と会話・ワーカーの選択を変更してください。
 
