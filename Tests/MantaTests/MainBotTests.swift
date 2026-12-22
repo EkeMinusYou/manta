@@ -127,4 +127,26 @@ struct MainBotTests {
     #expect(updated.worker == bot.worker && updated.projectIDs == bot.projectIDs)
     #expect(store.library.sessions[bot.id] == nil)
   }
+
+  @Test func firstLaunchOffersSetupWithoutGrantingAnAccount() throws {
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home, opensToday: true)
+    #expect(store.showsMainSetup)
+    store.openConversationSettings()
+    #expect(store.settingsPage == .accounts)
+    store.showsSettings = false
+    let account = Account(provider: .go, name: "work")
+    store.addAccount(account)
+    #expect(store.showsMainSetup)
+    #expect(store.mainBot?.allowed.isEmpty == true)
+    store.navigate(.chat)
+    #expect(store.showsMainSetup)
+    #expect(store.setChatChoice(account.chatDefault))
+    #expect(!store.showsMainSetup)
+    #expect(store.mainBot?.allowed == [account.id])
+    _ = try store.record(store.mainBotID, "user", "以前の会話")
+    #expect(store.setChatChoice(Choice()))
+    #expect(store.needsMainAccount)
+    #expect(!store.showsMainSetup)
+  }
 }

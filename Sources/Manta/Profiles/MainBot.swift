@@ -32,6 +32,18 @@ extension Store {
   var mainBotID: String { library.mainBotID ?? Library.initialBotID }
   var mainBot: Bot? { library.conversation(mainBotID) }
 
+  var needsMainAccount: Bool {
+    guard let bot = mainBot else { return false }
+    return !bot.allowed.contains(bot.main.accountID) || !accounts.contains { $0.id == bot.main.accountID }
+  }
+
+  var showsMainSetup: Bool {
+    guard page.personal, needsMainAccount, focusedApproval == nil, !busy, messages.isEmpty else {
+      return false
+    }
+    return page == .chat || (workItems.isEmpty && services.connections(for: [.calendar]).isEmpty)
+  }
+
   @discardableResult
   func setMainBot(_ id: String) -> Bool {
     guard (Library.valid(id) || id == Library.initialBotID),

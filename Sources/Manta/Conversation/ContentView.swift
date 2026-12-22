@@ -57,7 +57,7 @@ struct ContentView: View {
       let large = geometry.size.width >= 1080
       let agenda = store.page == .chat && showAgenda
       let inspector = direct ? detail != nil && store.bot != nil
-        : (store.page.hasInspector && large) || agenda
+        : (store.page.hasInspector && large && !store.showsMainSetup) || agenda
       let fittedPanels = PanelLayout(
         width: geometry.size.width, sidebarVisible: sidebarVisible,
         inspectorVisible: inspector, preferences: display)

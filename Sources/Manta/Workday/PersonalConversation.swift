@@ -7,31 +7,44 @@ struct PersonalConversation: View {
   var body: some View {
     let overview = store.page == .today && !store.todayChatVisible && store.focusedApproval == nil
     VStack(spacing: 0) {
-      if overview {
-        TodayOverview(hasInspector: hasInspector)
+      if store.showsMainSetup, let bot = store.mainBot {
+        MainChatSetup(bot: bot)
+      } else {
+        conversation(overview: overview)
       }
-      if let bot = store.mainBot {
-        if store.page == .today {
-          HStack {
-            ChatBotIdentity(bot: bot)
-            Spacer(minLength: 0)
-            expandChat
-          }.padding(.horizontal, 32).padding(.vertical, 12)
-        }
-        if !overview {
-          ConversationTimeline(bot: bot) { id in
-            if let job = store.library.jobs.first(where: { $0.id == id }) { store.showJob(job) }
-          }.id(bot.id)
-        }
-        if let approval = store.focusedApproval {
-          ApprovalPanel(item: approval)
-            .id(approval.id).fixedSize(horizontal: false, vertical: true)
-        }
+    }
+  }
+
+  @ViewBuilder private func conversation(overview: Bool) -> some View {
+    if overview {
+      TodayOverview(hasInspector: hasInspector)
+    }
+    if let bot = store.mainBot {
+      if store.page == .today {
+        HStack {
+          ChatBotIdentity(bot: bot)
+          Spacer(minLength: 0)
+          expandChat
+        }.padding(.horizontal, 32).padding(.vertical, 12)
+      }
+      if !overview {
+        ConversationTimeline(bot: bot) { id in
+          if let job = store.library.jobs.first(where: { $0.id == id }) { store.showJob(job) }
+        }.id(bot.id)
+      }
+      if let approval = store.focusedApproval {
+        ApprovalPanel(item: approval)
+          .id(approval.id).fixedSize(horizontal: false, vertical: true)
+      }
+      if store.needsMainAccount {
+        Button("会話用のアカウントを設定") { store.openConversationSettings() }
+          .buttonStyle(.manta(.primary)).padding(.vertical, 18)
+      } else {
         ConversationComposer(bot: bot)
-      } else if !overview {
-        Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.primary))
-          .frame(maxHeight: .infinity)
       }
+    } else if !overview {
+      Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.primary))
+        .frame(maxHeight: .infinity)
     }
   }
 
@@ -39,6 +52,42 @@ struct PersonalConversation: View {
     Button { store.navigate(.chat) } label: {
       Label("チャットを開く", systemImage: "arrow.up.left.and.arrow.down.right")
     }.buttonStyle(.manta(.link))
+  }
+}
+
+private struct MainChatSetup: View {
+  @EnvironmentObject private var store: Store
+  @Environment(\.display) private var display
+  @State private var selected = ""
+  let bot: Bot
+
+  var body: some View {
+    VStack(spacing: 18) {
+      BotAvatar(size: 62, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
+      Text("\(bot.name) とチャットを始める")
+        .font(display.ui(22, .bold)).lineLimit(2).accessibilityAddTraits(.isHeader)
+      if store.accounts.isEmpty {
+        Text("普段使っている CLI のアカウントを追加しましょう。")
+          .font(display.ui(14)).foregroundStyle(Color.mantaMuted)
+        Button("アカウントを設定") { store.openConversationSettings() }
+          .buttonStyle(.manta(.primary))
+      } else {
+        Text("メイン担当に利用を許可するアカウントを選んでください。")
+          .font(display.ui(14)).foregroundStyle(Color.mantaMuted)
+        ChoiceMenu(label: "会話用のアカウント", selection: $selected,
+                   options: store.accounts.map(DropdownOption.account))
+          .frame(maxWidth: 320)
+        let account = store.accounts.first { $0.id == selected }
+        Button("このアカウントで始める") {
+          if let account, store.setChatChoice(account.chatDefault) { store.navigate(.chat) }
+        }.buttonStyle(.manta(.primary)).disabled(account == nil)
+        Button("アカウント設定を開く") { store.openSettings(.accounts) }.buttonStyle(.manta(.link))
+      }
+    }
+    .multilineTextAlignment(.center)
+    .padding(24).frame(maxWidth: 490)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .id(bot.id)
   }
 }
 

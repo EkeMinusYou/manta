@@ -22,6 +22,7 @@ extension Preview {
     let work = Account(provider: .claude, name: "work")
     store.addAccount(personal)
     store.addAccount(work)
+    try screen("choose-account", .today)
     let web = Project(path: "/Projects/web")
     let api = Project(path: "/Projects/api")
     var dev = Bot(id: "dev", name: "ヤッチョ", allowed: [personal.id], main: personal.chatDefault,
