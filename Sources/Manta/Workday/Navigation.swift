@@ -13,18 +13,17 @@ extension Date {
 }
 
 enum DeskPage: Hashable {
-  case today, chat, requests, request(String), schedules, schedule(String)
+  case dashboard, chat, requests, request(String), schedules, schedule(String)
   case profile, conversation, approvals
   case reviews, replies, waiting, services, external(String)
 
-  var personal: Bool { self == .today || self == .chat }
-  var hasTimeline: Bool { personal || self == .conversation }
+  var personal: Bool { self == .dashboard || self == .chat }
+  var hasTimeline: Bool { self == .chat || self == .conversation }
 }
 
 struct DeskLocation {
   let page: DeskPage
   let selected: String
-  let todayChatVisible: Bool
   let source: String?
   let index: TimelineIndex?
   let job: String?
@@ -53,7 +52,7 @@ extension Store {
   func navigate(_ target: DeskPage, botID: String? = nil, push: Bool = true) {
     let destination: String
     switch target {
-    case .today, .chat: destination = mainBotID
+    case .dashboard, .chat: destination = mainBotID
     case .profile, .conversation:
       guard let id = botID ?? bot?.id, bots.contains(where: { $0.id == id }) else {
         error = "担当の Bot が見つかりません。"
@@ -68,16 +67,13 @@ extension Store {
       var anchor: String?
       if page == .requests, case .request(let id) = target { anchor = id }
       backStack.append(DeskLocation(
-        page: page, selected: selected, todayChatVisible: todayChatVisible,
+        page: page, selected: selected,
         source: sourceMessageID, index: historyIndex, job: jobFocus,
         requestAnchor: anchor, requestFilter: requestFilter, scheduledOnly: scheduledOnly,
         agendaDay: agendaDay))
       if backStack.count > 32 { backStack.removeFirst() }
     }
-    if target == .today {
-      todayChatVisible = push && page == .chat
-      if !push { agendaDay = 0 }
-    }
+    if target == .dashboard && !push { agendaDay = 0 }
     if target == .requests && page != .requests {
       requestFilter = ""
       scheduledOnly = false
@@ -90,7 +86,7 @@ extension Store {
     markConversationRead()
   }
 
-  func goBack(_ fallback: DeskPage = .today) {
+  func goBack(_ fallback: DeskPage = .chat) {
     guard let previous = backStack.popLast() else {
       navigate(fallback, push: false)
       return
@@ -98,7 +94,6 @@ extension Store {
     let stack = backStack
     navigate(previous.page, botID: previous.selected, push: false)
     backStack = stack
-    todayChatVisible = previous.todayChatVisible
     agendaDay = previous.agendaDay
     if previous.page == .requests {
       requestAnchor = previous.requestAnchor
@@ -169,11 +164,11 @@ extension Bot {
 }
 
 extension DeskPage {
-  static let primary: [Self] = [.today, .chat, .requests, .schedules]
+  static let primary: [Self] = [.dashboard, .chat, .requests, .schedules]
   var title: String {
     switch self {
-    case .today: "今日"
-    case .chat: "チャット"
+    case .dashboard: "ダッシュボード"
+    case .chat: "メインチャット"
     case .requests: "依頼と結果"
     case .request: "依頼の詳細"
     case .schedules: "スケジュール"
@@ -190,7 +185,7 @@ extension DeskPage {
   }
   var symbol: String {
     switch self {
-    case .today: "sun.max"
+    case .dashboard: "square.grid.2x2"
     case .chat, .conversation: "bubble.left.and.bubble.right"
     case .requests, .request: "checklist"
     case .schedules, .schedule: "calendar.badge.clock"
@@ -213,7 +208,7 @@ extension DeskPage {
 
   var hasInspector: Bool {
     switch self {
-    case .today, .schedules, .schedule, .profile, .request, .external: true
+    case .dashboard, .schedules, .schedule, .profile, .request, .external: true
     default: false
     }
   }

@@ -39,7 +39,7 @@ struct UsageRefreshTests {
       #expect(account.name == "work")
       return UsageReading(windows: [UsageWindow(id: "test", label: "5時間", usedPercent: 37)])
     }
-    store.navigate(.today)
+    store.navigate(.dashboard)
     await store.refreshUsage()
     #expect(store.usage.accounts.isEmpty)
     #expect(store.setChatChoice(Choice(accountID: work.id, model: "fixture", mode: "read-only")))

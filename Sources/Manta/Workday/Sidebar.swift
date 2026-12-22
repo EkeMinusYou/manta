@@ -52,7 +52,7 @@ struct DeskSidebar: View {
       ScrollViewReader { scroll in
         ScrollView {
           VStack(spacing: compact ? 0 : 3) {
-            navigation(.today).id(DeskPage.today)
+            navigation(.dashboard).id(DeskPage.dashboard)
             navigation(.requests)
             navigation(.schedules)
             navigation(.approvals, count: String(store.pending.count), warning: !store.pending.isEmpty)
@@ -95,7 +95,7 @@ struct DeskSidebar: View {
           if let id {
             scroll.scrollTo(id)
           } else if previous != nil, store.page.personal {
-            scroll.scrollTo(DeskPage.today)
+            scroll.scrollTo(DeskPage.dashboard)
           }
         }
       }

@@ -38,10 +38,7 @@ extension Store {
   }
 
   var showsMainSetup: Bool {
-    guard page.personal, needsMainAccount, focusedApproval == nil, !busy, messages.isEmpty else {
-      return false
-    }
-    return page == .chat || (workItems.isEmpty && services.connections(for: [.calendar]).isEmpty)
+    page == .chat && needsMainAccount && focusedApproval == nil && !busy && messages.isEmpty
   }
 
   @discardableResult

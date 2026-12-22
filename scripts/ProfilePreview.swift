@@ -136,7 +136,7 @@ extension Preview {
     try render(ContentView(), store, "profile-result-compact", 860, 600, dark: true)
     store.navigate(.requests)
     try render(ContentView(), store, "profile-requests-compact", 860, 600)
-    store.navigate(.today)
+    store.navigate(.dashboard)
     try render(ContentView(), store, "profile-today-wide", 1500, 900)
     try render(ContentView(), store, "profile-today-compact", 860, 600, dark: true)
     var large = store.appearance

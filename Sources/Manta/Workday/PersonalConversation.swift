@@ -2,36 +2,22 @@ import SwiftUI
 
 struct PersonalConversation: View {
   @EnvironmentObject private var store: Store
-  let hasInspector: Bool
 
   var body: some View {
-    let overview = store.page == .today && !store.todayChatVisible && store.focusedApproval == nil
     VStack(spacing: 0) {
       if store.showsMainSetup, let bot = store.mainBot {
         MainChatSetup(bot: bot)
       } else {
-        conversation(overview: overview)
+        conversation
       }
     }
   }
 
-  @ViewBuilder private func conversation(overview: Bool) -> some View {
-    if overview {
-      TodayOverview(hasInspector: hasInspector)
-    }
+  @ViewBuilder private var conversation: some View {
     if let bot = store.mainBot {
-      if store.page == .today && !overview {
-        HStack {
-          ChatBotIdentity(bot: bot)
-          Spacer(minLength: 0)
-          expandChat
-        }.padding(.horizontal, 32).padding(.vertical, 12)
-      }
-      if !overview {
-        ConversationTimeline(bot: bot) { id in
-          if let job = store.library.jobs.first(where: { $0.id == id }) { store.showJob(job) }
-        }.id(bot.id)
-      }
+      ConversationTimeline(bot: bot) { id in
+        if let job = store.library.jobs.first(where: { $0.id == id }) { store.showJob(job) }
+      }.id(bot.id)
       if let approval = store.focusedApproval {
         ApprovalPanel(item: approval)
           .id(approval.id).fixedSize(horizontal: false, vertical: true)
@@ -42,16 +28,10 @@ struct PersonalConversation: View {
       } else {
         ConversationComposer(bot: bot)
       }
-    } else if !overview {
+    } else {
       Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.primary))
         .frame(maxHeight: .infinity)
     }
-  }
-
-  private var expandChat: some View {
-    Button { store.navigate(.chat) } label: {
-      Label("チャットを開く", systemImage: "arrow.up.left.and.arrow.down.right")
-    }.buttonStyle(.manta(.link))
   }
 }
 
@@ -91,7 +71,7 @@ private struct MainChatSetup: View {
   }
 }
 
-private struct TodayOverview: View {
+struct Dashboard: View {
   @EnvironmentObject private var store: Store
   @EnvironmentObject private var hub: ServiceHub
   @Environment(\.conversationLayout) private var layout

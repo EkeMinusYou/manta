@@ -24,7 +24,7 @@ struct MainBotTests {
     let previous = Message(date: Date(timeIntervalSince1970: 1_800_000_000), role: "user", text: "以前のチャット")
     try history.append(previous)
 
-    let store = Store(home: home, opensToday: true)
+    let store = Store(home: home, opensMainChat: true)
     let manta = try #require(store.mainBot)
     #expect(manta.id == Library.initialBotID && manta.name == "Manta")
     #expect(manta.main == choice && manta.allowed == [account.id])
@@ -64,7 +64,7 @@ struct MainBotTests {
     try Library(bots: [Bot(id: "other", name: "他の Bot")], mainBotID: "missing").save(home)
     let settings = home.appendingPathComponent("native.json")
     let original = try Data(contentsOf: settings)
-    let store = Store(home: home, opensToday: true)
+    let store = Store(home: home, opensMainChat: true)
     #expect(store.error != nil)
     #expect(store.mainBot == nil && store.selected.isEmpty)
     #expect(!store.setMainBot("other"))
@@ -73,7 +73,7 @@ struct MainBotTests {
 
   @Test func switchingPreservesDraftsSourcesAndRunningWorkAtTheirOriginalBot() throws {
     defer { try? FileManager.default.removeItem(at: home) }
-    let store = Store(home: home, opensToday: true)
+    let store = Store(home: home, opensMainChat: true)
     let old = try #require(store.mainBot)
     let next = try #require(store.addBot("相談", open: false))
     let origin = try store.record(old.id, "user", "以前の依頼")
@@ -94,14 +94,14 @@ struct MainBotTests {
     store.openSchedule(from: message, in: old.id)
     #expect(store.editingSchedule?.botID == old.id)
     #expect(store.editingSchedule?.source == ScheduleSource(conversation: old.id, message: origin))
-    store.navigate(.today)
+    store.navigate(.dashboard)
     #expect(store.draft == "次の下書き" && store.selected == next.id)
-    #expect(Store(home: home, opensToday: true).selected == next.id)
+    #expect(Store(home: home, opensMainChat: true).selected == next.id)
   }
 
   @Test func accountChangeKeepsExplicitPermissionAndAssignments() throws {
     defer { try? FileManager.default.removeItem(at: home) }
-    let store = Store(home: home, opensToday: true)
+    let store = Store(home: home, opensMainChat: true)
     let first = Account(provider: .codex, name: "first")
     let next = Account(provider: .codex, name: "next")
     let unused = Account(provider: .codex, name: "unused")
@@ -130,7 +130,7 @@ struct MainBotTests {
 
   @Test func firstLaunchOffersSetupWithoutGrantingAnAccount() throws {
     defer { try? FileManager.default.removeItem(at: home) }
-    let store = Store(home: home, opensToday: true)
+    let store = Store(home: home, opensMainChat: true)
     #expect(store.showsMainSetup)
     store.openConversationSettings()
     #expect(store.settingsPage == .accounts)

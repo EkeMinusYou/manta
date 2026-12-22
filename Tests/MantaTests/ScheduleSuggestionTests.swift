@@ -7,7 +7,7 @@ struct ScheduleSuggestionTests {
   @Test func proposalsRemainPrivateInHistoryUntilSavedAndHaveOneStableLink() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensMainChat: true)
     let account = Account(provider: .codex, name: "test")
     store.addAccount(account)
     store.addBot("ミナ", accountID: account.id)
@@ -28,7 +28,7 @@ struct ScheduleSuggestionTests {
     #expect(store.pending.isEmpty && store.workItems.isEmpty && store.library.jobs.isEmpty)
     #expect(store.scheduler.automations.isEmpty)
     #expect(try store.history(mina.id).recent(limit: 10).isEmpty)
-    let restored = Store(home: root, opensToday: true)
+    let restored = Store(home: root, opensMainChat: true)
     let message = try #require(restored.messages.last)
     #expect(message.requestID == user && message.role == "assistant")
     #expect(!message.text.contains("MANTA["))
@@ -49,7 +49,7 @@ struct ScheduleSuggestionTests {
     var updated = entry
     updated.botID = sora.id
     #expect(restored.saveSchedule(updated))
-    let final = Store(home: root, opensToday: true)
+    let final = Store(home: root, opensMainChat: true)
     let saved = try #require(final.scheduler.automations.first)
     #expect(saved.botID == sora.id && saved.confirmedChoice == sora.main)
     #expect(saved.source == ScheduleSource(conversation: Library.initialBotID, message: user))
@@ -66,7 +66,7 @@ struct ScheduleSuggestionTests {
   @Test func manualReservationAndLaterSuggestionUseTheSameConversationAndRequest() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensMainChat: true)
     let account = Account(provider: .codex, name: "test")
     store.addAccount(account)
     let bot = try #require(store.addBot("ミナ", accountID: account.id))
@@ -96,12 +96,12 @@ struct ScheduleSuggestionTests {
   @Test func creatingAMissingOwnerDoesNotReplaceTheScheduleOrPersonalDraft() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensMainChat: true)
     store.draft = "書きかけ"
     store.editSchedule(prompt: "一度だけ作成")
     let id = try #require(store.editingSchedule?.id)
     let bot = try #require(store.addBot("新しい担当", open: false))
-    #expect(store.page == .today && store.sheet == .schedule)
+    #expect(store.page == .chat && store.sheet == .schedule)
     #expect(store.draft == "書きかけ" && store.selected == Library.initialBotID)
     #expect(store.editingSchedule?.id == id && store.editingSchedule?.prompt == "一度だけ作成")
     #expect(store.bots.contains(where: { $0.id == bot.id }))

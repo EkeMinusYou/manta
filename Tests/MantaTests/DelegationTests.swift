@@ -12,7 +12,7 @@ struct DelegationTests {
   private func cleanup() { try? FileManager.default.removeItem(at: root) }
 
   private func makeStore(cli: URL? = nil) throws -> (Store, Bot, Bot) {
-    let store = Store(home: root, opensToday: true, executable: { _ in cli })
+    let store = Store(home: root, opensMainChat: true, executable: { _ in cli })
     store.addAccount(personal)
     store.addAccount(work)
     #expect(store.setChatChoice(personal.chatDefault))

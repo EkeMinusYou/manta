@@ -26,7 +26,6 @@ final class Store: ObservableObject {
   var requestAnchor: String?
   @Published var editingSchedule: Automation?
   @Published var agendaDay = 0
-  @Published var todayChatVisible = false
   @Published var delegationText = [UUID: String]()
   @Published var handoffText = [UUID: String]()
   @Published var handoffTargets = [UUID: String]()
@@ -110,7 +109,7 @@ final class Store: ObservableObject {
   var upkeepResult: String { library.upkeep[selected] ?? "" }
 
   init(
-    home: URL, profile: ProfileRecord? = nil, opensToday: Bool = false, readUsage: UsageReader? = nil,
+    home: URL, profile: ProfileRecord? = nil, opensMainChat: Bool = false, readUsage: UsageReader? = nil,
     executable: @escaping (Provider) -> URL? = Workspace.executable
   ) {
     self.executable = executable
@@ -130,7 +129,7 @@ final class Store: ObservableObject {
       let recovered = loaded.recoverWorktreeCleanup(home: home)
       if prepared || recovered { try loaded.save(home) }
       library = loaded
-      if opensToday { navigate(.today, push: false) } else { selectFirst() }
+      if opensMainChat { navigate(.chat, push: false) } else { selectFirst() }
       recoverReports()
     } catch {
       readable = false
@@ -492,7 +491,7 @@ final class Store: ObservableObject {
   }
   private var showingConversation: Bool {
     if let profiles, profiles.active !== self { return false }
-    return !showsSettings && page.hasTimeline && (page != .today || todayChatVisible) && sourceMessageID == nil
+    return !showsSettings && page.hasTimeline && sourceMessageID == nil
   }
 
   func markConversationRead() {

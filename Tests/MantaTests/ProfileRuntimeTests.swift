@@ -10,6 +10,26 @@ struct ProfileRuntimeTests {
 
   private func cleanup() { try? FileManager.default.removeItem(at: root) }
 
+  @Test func launchAndProfileSwitchOpenMainChatAndPreserveDrafts() throws {
+    defer { cleanup() }
+    let app = ProfileController(root: root, executable: { _ in nil })
+    let first = try #require(app.active)
+    let id = try #require(first.profileID)
+    #expect(first.page == .chat && first.showsMainSetup)
+    first.draft = "下書き"
+    first.navigate(.dashboard)
+    #expect(!first.page.hasTimeline && !first.showsMainSetup)
+    #expect(DeskPage.primary.prefix(2) == [.dashboard, .chat])
+    try app.create(name: "別のプロフィール", symbol: "briefcase")
+    #expect(app.active?.page == .chat && app.active?.draft == "")
+    try app.select(id)
+    #expect(first.page == .chat && first.selected == first.mainBotID)
+    #expect(first.draft == "下書き" && first.backStack.isEmpty)
+    first.navigate(.dashboard)
+    let reopened = ProfileController(root: root, executable: { _ in nil })
+    #expect(reopened.active?.profileID == id && reopened.active?.page == .chat)
+  }
+
   @Test func switchingLeavesPendingRepliesAndReservationsInTheOriginProfile() throws {
     defer { cleanup() }
     let app = ProfileController(root: root, executable: { _ in nil })

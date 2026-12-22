@@ -44,7 +44,7 @@ extension Store {
       pending.append(contentsOf: proposals)
       for proposal in proposals { confirmDelegation(proposal.id, task: task) }
       if selected == source && sourceMessageID != nil { restoreRecent() }
-      if page == .today { todayChatVisible = true }
+      if page == .dashboard { navigate(.chat) }
     }
   }
 

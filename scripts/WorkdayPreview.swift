@@ -13,7 +13,7 @@ extension Preview {
       try render(ContentView(), store, "desk-" + name, 1280, 820)
       try render(ContentView(), store, "desk-" + name + "-compact", 860, 600, dark: true)
     }
-    try screen("empty", .today)
+    try screen("empty", .chat)
     try screen("no-chat", .chat)
     try screen("no-services", .services)
     try screen("no-reviews", .reviews)
@@ -22,7 +22,7 @@ extension Preview {
     let work = Account(provider: .claude, name: "work")
     store.addAccount(personal)
     store.addAccount(work)
-    try screen("choose-account", .today)
+    try screen("choose-account", .chat)
     let web = Project(path: "/Projects/web")
     let api = Project(path: "/Projects/api")
     var dev = Bot(id: "dev", name: "ヤッチョ", allowed: [personal.id], main: personal.chatDefault,
@@ -35,7 +35,8 @@ extension Preview {
     store.library.bots += [dev, mina, sora]
     store.library.projects = [web, api]
     store.setChatChoice(personal.chatDefault)
-    try screen("ready", .today)
+    try screen("main-start", .chat)
+    try screen("ready", .dashboard)
     try render(ContentView(), store, "desk-ready-wide", 1920, 1080, dark: true)
     let now = Date()
     let day = Calendar.current.startOfDay(for: now)
@@ -83,9 +84,9 @@ extension Preview {
                 title: "1 on 1　佐藤さん", detail: "会議室 3", date: time(16), end: time(16,30))
     ]
     store.services.preview([gitea], items, at: now)
-    try screen("gitea-only", .today)
+    try screen("gitea-only", .dashboard)
     store.services.preview([slack], items, at: now)
-    try screen("slack-only", .today)
+    try screen("slack-only", .dashboard)
     store.services.preview([github, gitea, calendar, slack], items, at: now)
     store.services.track(watch, true)
     let memo = try store.record(mina.id, "user", "レポートで分からない件数は未確認と書いてね。")
@@ -121,9 +122,9 @@ extension Preview {
                               action: .permission(key: second.id, nonce: "preview", reply: { _ in }))]
     let q = try store.record(Library.initialBotID, "user", "「お手すきの際に」を英語で自然に言いたい")
     try store.record(Library.initialBotID, "assistant", "同僚なら **when you get a chance** が自然です。\n\nCould you take a look when you get a chance?\n\n少し丁寧にしたければ **when you have a moment** も使えます。", requestID: q)
-    store.navigate(.today, push: false)
+    store.navigate(.dashboard, push: false)
     store.draft = "14時のリリース判定で、何を確認すればいい？"
-    try screen("today", .today)
+    try screen("today", .dashboard)
     try render(ContentView(), store, "desk-monitor", 1920, 1080, dark: true)
     try screen("chat", .chat)
     let approval = try store.proposeHandoff(project: "web", task: "ログインできない理由と、再試行の手順が分かるか確認して。", origin: q)
@@ -198,7 +199,7 @@ extension Preview {
                "desk-github-shared-large", 560, 488, dark: true)
     try render(ConnectionEditor(value: manual), store, "desk-github-token-large", 560, 540, dark: true)
     store.services.preview([github, gitea, calendar, slack], items, at: now)
-    try screen("large", .today)
+    try screen("large", .dashboard)
     try render(ShareReference(item: review, event: meeting, includeTime: true, includeLink: true),
                store, "desk-share-large", 510, 554)
     try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,

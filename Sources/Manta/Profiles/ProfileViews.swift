@@ -239,7 +239,7 @@ struct ProfileSettingsPane: View {
         HStack(alignment: .top, spacing: 12) {
           VStack(alignment: .leading, spacing: 8) {
             Text("メイン担当").font(display.ui(17, .bold)).accessibilityAddTraits(.isHeader)
-            caption("「今日」と「チャット」で話す Bot です。")
+            caption("メインチャットで話す Bot です。")
           }
           Spacer(minLength: 0)
           ChoiceMenu(

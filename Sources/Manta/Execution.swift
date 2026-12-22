@@ -21,7 +21,7 @@ extension Store {
         outbox[bot.id, default: []].append(message)
       }
     } else if !deliver(message, to: bot.id) { return }
-    if page == .today { todayChatVisible = true }
+    if page == .dashboard { navigate(.chat) }
     if sourceMessageID != nil { restoreRecent() }
     draftImages.removeAll()
     draft = ""

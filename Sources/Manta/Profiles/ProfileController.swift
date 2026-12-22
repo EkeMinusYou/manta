@@ -47,7 +47,7 @@ final class ProfileController: ObservableObject {
 
   private func open(_ profile: ProfileRecord, in index: ProfileCatalog) throws -> Store {
     let home = try index.home(for: profile)
-    let store = Store(home: home, profile: profile, opensToday: true, readUsage: readUsage,
+    let store = Store(home: home, profile: profile, opensMainChat: true, readUsage: readUsage,
                       executable: executable)
     guard store.readable else { throw MantaError(store.error ?? "設定を読み込めません。") }
     store.profiles = self
@@ -59,6 +59,7 @@ final class ProfileController: ObservableObject {
     else { throw MantaError("プロフィールの保存先を確認できません。") }
     let store = try stores[id] ?? open(profile, in: updated)
     try updated.select(id)
+    if id != catalog?.activeID { store.navigate(.chat, push: false) }
     stores[id] = store
     catalog = updated
     error = nil

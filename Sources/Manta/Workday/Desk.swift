@@ -22,7 +22,7 @@ struct DeskHeader: View {
       if store.page == .chat, let bot = store.mainBot {
         ChatBotIdentity(bot: bot)
       }
-      if store.page == .today {
+      if store.page == .dashboard {
         TimelineView(.everyMinute) { clock in
           Text(clock.date, format: .dateTime.month().day().weekday())
             .font(display.ui(14, .medium)).foregroundStyle(Color.mantaMuted)
@@ -41,15 +41,7 @@ struct DeskHeader: View {
 
   @ViewBuilder private var actions: some View {
     switch store.page {
-    case .today:
-      if store.todayChatVisible {
-        Button("進行中の仕事へ") { store.todayChatVisible = false }.buttonStyle(.manta(.link))
-      } else if store.focusedApproval == nil && (!store.messages.isEmpty || !store.draft.isEmpty || !store.draftImages.isEmpty) {
-        Button { store.navigate(.chat) } label: {
-          Label("チャットを開く", systemImage: "bubble.left")
-        }.buttonStyle(PanelButton()).help("メインチャットを開く")
-      }
-      if let bot = store.mainBot { ChatMemoryButton(bot: bot).id(bot.id) }
+    case .dashboard:
       TimelineView(.everyMinute) { clock in
         Label(clock.date.workTime, systemImage: "clock").labelStyle(.titleAndIcon)
           .font(display.ui(17, .bold)).monospacedDigit()
@@ -130,7 +122,6 @@ private struct ChatMemoryButton: View {
     .onChange(of: store.historyJump) {
       if showingMemory && store.historyJump != nil {
         showingMemory = false
-        if store.page == .today { store.todayChatVisible = true }
       }
     }
   }
@@ -152,8 +143,10 @@ struct DeskContent: View {
 
   var body: some View {
     switch store.page {
-    case .today, .chat:
-      PersonalConversation(hasInspector: hasInspector)
+    case .dashboard:
+      Dashboard(hasInspector: hasInspector)
+    case .chat:
+      PersonalConversation()
     case .requests:
       RequestsView()
     case .request(let id):
@@ -187,7 +180,7 @@ struct DeskInspector: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 23) {
         switch store.page {
-        case .today, .schedules, .chat: Agenda()
+        case .dashboard, .schedules, .chat: Agenda()
         case .schedule(let id):
           if let entry = scheduler.automations.first(where: { $0.id == id }) {
             ScheduleOwner(entry: entry)

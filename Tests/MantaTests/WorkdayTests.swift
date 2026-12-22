@@ -12,7 +12,7 @@ struct WorkdayTests {
 
   @Test func mainBotSharesItsDraftAndKeepsItsOwnHistoryMemoryAndAccounts() throws {
     defer { cleanup() }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensMainChat: true)
     let main = try #require(store.mainBot)
     #expect(main.id == Library.initialBotID)
     #expect(store.selected == main.id && store.bots == [main])
@@ -23,7 +23,7 @@ struct WorkdayTests {
     try store.record(id, "user", "社内用")
     try store.history(id).remember("担当者の取り決め", source: nil)
     store.library.sessions[id] = "assigned"
-    store.navigate(.today)
+    store.navigate(.dashboard)
     #expect(store.bot?.main.accountID == "")
     #expect(store.draft.isEmpty && store.memory.isEmpty)
     #expect(try store.search("社内用").isEmpty)
@@ -76,7 +76,7 @@ struct WorkdayTests {
     #expect(store.setChatChoice(work.chatDefault))
     #expect(store.library.sessions[id] == "assigned")
     #expect(store.library.sessions[main.id] == nil)
-    let restored = Store(home: root, opensToday: true)
+    let restored = Store(home: root, opensMainChat: true)
     #expect(restored.selected == main.id && restored.messages.count == 2)
     #expect(restored.bots.map(\.id) == [main.id, id])
     #expect(restored.bot?.main == work.chatDefault)
@@ -88,7 +88,7 @@ struct WorkdayTests {
 
   @Test func resultSearchOnlyFollowsReferencesAndBackRestoresTheReadingContext() async throws {
     defer { cleanup() }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensMainChat: true)
     store.addBot("担当")
     let bot = try #require(store.bot)
     let same = "duplicate"
@@ -104,8 +104,7 @@ struct WorkdayTests {
     #expect(try await query.matches(in: store) == [key])
     #expect(try await ResultSearch("無関係", items: store.workItems).matches(in: store).isEmpty)
     #expect(try store.history(Library.initialBotID).excerpt(result) == answer.text)
-    store.navigate(.today)
-    store.todayChatVisible = true
+    store.navigate(.chat)
     store.agendaDay = 2
     let index = try TimelineIndex(scope: .search("延期"), history: store.history(Library.initialBotID))
     #expect(store.reveal(result, from: index))
@@ -121,13 +120,13 @@ struct WorkdayTests {
     #expect(store.page == .requests && store.requestAnchor == key)
     #expect(store.requestFilter == "延期" && !store.scheduledOnly)
     store.goBack()
-    #expect(store.page == .today && store.todayChatVisible && store.agendaDay == 2)
+    #expect(store.page == .chat && store.agendaDay == 2)
     #expect(store.sourceMessageID == answer.id && store.historyIndex?.scope == .search("延期"))
   }
 
   @Test func chatDoesNotTurnEveryQuestionIntoARequest() throws {
     defer { cleanup() }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensMainChat: true)
     let id = try store.record(Library.initialBotID, "user", "こんにちは")
     var turn = Turn(botID: Library.initialBotID, jobID: nil, scheduled: nil)
     turn.requestID = id
@@ -163,7 +162,7 @@ struct WorkdayTests {
     bot.main = chat.chatDefault
     bot.worker = Choice()
     #expect(store.saveBot(bot))
-    let restored = Store(home: root, opensToday: true)
+    let restored = Store(home: root, opensMainChat: true)
     let history = try restored.history(bot.id)
     try history.append(response, author: AnswerAuthor(name: bot.name, choice: bot.main))
     let key = try restored.keepResult(response, in: bot.id)
@@ -311,7 +310,7 @@ struct WorkdayTests {
     let turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
     let text = try turn.prompt(bot: bot, history: store.history(bot.id), projects: [], context: "")
     #expect(text.contains("集計・週報"))
-    store.navigate(.today)
+    store.navigate(.dashboard)
     let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(Library.initialBotID), projects: [], context: "")
     #expect(!prompt.contains("集計・週報"))
   }
@@ -356,7 +355,7 @@ struct WorkdayTests {
     echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"status":"completed"}}}'
     """#.write(to: cli, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
-    let store = Store(home: root, opensToday: true, executable: { _ in cli })
+    let store = Store(home: root, opensMainChat: true, executable: { _ in cli })
     let worker = Account(provider: .codex, name: "assigned")
     store.addAccount(chat)
     store.addAccount(worker)
@@ -372,7 +371,7 @@ struct WorkdayTests {
     try store.history(bot.id).remember("private-bot-fact", source: nil)
     let busy = Turn(botID: bot.id, jobID: nil, scheduled: nil)
     store.turns[bot.id] = busy
-    store.navigate(.today)
+    store.navigate(.chat)
     store.draft = "request-private-chat"
     store.send()
     store.navigate(.chat)
@@ -406,14 +405,14 @@ struct WorkdayTests {
     try await FlowTests().wait { store.jobs.first?.active == false }
     #expect(try store.history(bot.id).search("worker result").count == 2)
     #expect(try store.history(Library.initialBotID).recent(limit: 100).map(\.id) == chatHistory)
-    let restored = Store(home: root, opensToday: true)
+    let restored = Store(home: root, opensMainChat: true)
     #expect(restored.workItem(workID)?.source?.conversation == Library.initialBotID)
     #expect(restored.workItem(workID)?.jobs.count == 1)
   }
 
   @Test func ambiguousProjectsAreNeverPickedAndRevocationBlocksAStaleApproval() throws {
     defer { cleanup() }
-    let store = Store(home: root, opensToday: true, executable: { _ in nil })
+    let store = Store(home: root, opensMainChat: true, executable: { _ in nil })
     store.addAccount(chat)
     store.addProject(root.appendingPathComponent("web"))
     for name in ["first", "second"] {
