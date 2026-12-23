@@ -101,7 +101,7 @@ struct ChatBotIdentity: View {
         BotAvatar(size: 28, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
         Text(bot.name).font(display.ui(15, .bold)).lineLimit(1).truncationMode(.middle)
       }
-    }.buttonStyle(.plain).help("\(bot.name) の担当を見る")
+    }.buttonStyle(.plain).help("\(bot.name) の概要を開く")
   }
 }
 

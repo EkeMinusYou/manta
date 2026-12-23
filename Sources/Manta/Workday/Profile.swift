@@ -33,7 +33,7 @@ struct Profile: View {
       HStack(spacing: 14) {
         BotIdentity(bot: bot, large: true)
         Spacer(minLength: 0)
-        Button { store.navigate(bot.id == store.mainBotID ? .chat : .conversation, botID: bot.id) } label: {
+        Button { store.openBotChat(bot.id) } label: {
           Label("チャットを開く", systemImage: "bubble.left.and.bubble.right")
         }.buttonStyle(.manta(.primary)).fixedSize()
       }

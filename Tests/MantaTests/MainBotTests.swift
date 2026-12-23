@@ -7,6 +7,31 @@ import Testing
 struct MainBotTests {
   private let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
+  @Test func sidebarOpensEachBotsChatWithItsOwnDraft() throws {
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home, opensMainChat: true)
+    let main = store.mainBotID
+    let account = Account(provider: .codex, name: "work")
+    store.addAccount(account)
+    let first = try #require(store.addBot("ミナ", accountID: account.id, open: false))
+    let second = try #require(store.addBot("ソラ", accountID: account.id, open: false))
+    store.draft = "メイン用"
+    store.navigate(.dashboard)
+    store.openBotChat(first.id, push: false)
+    #expect(store.page == .conversation && store.selected == first.id)
+    #expect(store.backStack.isEmpty && store.draft.isEmpty)
+    store.draft = "ミナ用"
+    store.navigate(.profile, botID: first.id)
+    store.goBack()
+    #expect(store.page == .conversation && store.draft == "ミナ用")
+    store.openBotChat(second.id, push: false)
+    #expect(store.page == .conversation && store.selected == second.id && store.draft.isEmpty)
+    store.openBotChat(main, push: false)
+    #expect(store.page == .chat && store.selected == main && store.draft == "メイン用")
+    store.openBotChat(first.id, push: false)
+    #expect(store.draft == "ミナ用")
+  }
+
   @Test func legacyChatBecomesARegularBotWithoutMovingHistoryOrGrantingProjects() throws {
     defer { try? FileManager.default.removeItem(at: home) }
     let account = Account(provider: .codex, name: "personal")

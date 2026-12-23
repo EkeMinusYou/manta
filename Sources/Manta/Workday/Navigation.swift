@@ -49,6 +49,10 @@ extension Account {
 }
 
 extension Store {
+  func openBotChat(_ id: String, push: Bool = true) {
+    navigate(id == mainBotID ? .chat : .conversation, botID: id, push: push)
+  }
+
   func navigate(_ target: DeskPage, botID: String? = nil, push: Bool = true) {
     let destination: String
     switch target {
@@ -173,7 +177,7 @@ extension DeskPage {
     case .request: "依頼の詳細"
     case .schedules: "スケジュール"
     case .schedule: "予約の詳細"
-    case .profile: "Bot 一覧"
+    case .profile: "Bot の概要"
     case .conversation: "会話"
     case .approvals: "承認待ち"
     case .reviews: "レビュー依頼"

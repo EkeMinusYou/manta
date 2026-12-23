@@ -173,7 +173,7 @@ struct DeskSidebar: View {
     let working = store.turns.values.contains { $0.botID == bot.id && !$0.cancelled }
       || store.library.jobs.contains { $0.botID == bot.id && $0.active }
     return Button {
-      store.navigate(main ? .chat : .profile, botID: bot.id, push: false)
+      store.openBotChat(bot.id, push: false)
     } label: {
       HStack(spacing: 11) {
         BotAvatar(size: 36, colorIndex: colorIndex)
@@ -196,12 +196,10 @@ struct DeskSidebar: View {
       .help(bot.name + " · " + bot.responsibility + (main ? " · メイン担当" : "") + (working ? " · 実行中" : ""))
       .accessibilityAddTraits(selected ? .isSelected : [])
       .contextMenu {
-        if main {
-          Button("Bot の概要を開く") { store.navigate(.profile, botID: bot.id) }
-        }
-        Button("チャットを開く") { store.navigate(main ? .chat : .conversation, botID: bot.id) }
+        Button("チャットを開く") { store.openBotChat(bot.id) }
+        Button("Bot の概要を開く") { store.navigate(.profile, botID: bot.id) }
         Button("履歴を検索…") {
-          store.navigate(main ? .chat : .conversation, botID: bot.id)
+          store.openBotChat(bot.id)
           store.sheet = .search
         }
         Button("Bot の設定…") {

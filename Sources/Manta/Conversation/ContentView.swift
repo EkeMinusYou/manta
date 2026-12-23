@@ -264,7 +264,7 @@ struct ContentView: View {
             }.lineLimit(1)
           }.contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help("担当と記憶を開く")
+        .buttonStyle(.plain).help("\(bot.name) の概要を開く")
       }
       Spacer(minLength: 4)
       Group {
