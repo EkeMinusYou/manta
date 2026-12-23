@@ -73,7 +73,7 @@ struct Profile: View {
         }.buttonStyle(.manta(.link))
       }
     }
-    .sheet(item: $editor) { target in NoteEditor(target: target, initial: store.soul) }
+    .mantaSheet(item: $editor) { target in NoteEditor(target: target, initial: store.soul) }
   }
 }
 
@@ -125,6 +125,6 @@ struct ProfileNotes: View {
       Hairline()
       DeskNote("会話と記憶は Bot ごとに保存します。共通の方針と記憶はプロフィールの設定で編集できます。")
     }
-    .sheet(item: $editor) { target in NoteEditor(target: target, initial: store.memory) }
+    .mantaSheet(item: $editor) { target in NoteEditor(target: target, initial: store.memory) }
   }
 }

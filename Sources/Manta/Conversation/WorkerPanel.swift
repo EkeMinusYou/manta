@@ -72,7 +72,7 @@ struct WorkerPanel: View {
         if focusedJobID == id { proxy.scrollTo(id) }
       }
     }
-    .sheet(item: $editing) { job in
+    .mantaSheet(item: $editing) { job in
       WorkerInstruction(job: job)
     }
   }

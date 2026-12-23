@@ -71,7 +71,7 @@ struct ApprovalPanel: View {
       .padding(.top, compact ? 2 : 8)
       HStack {
         Button("詳細") { details = true }.buttonStyle(.manta(.link))
-          .popover(isPresented: $details) {
+          .mantaPopover(isPresented: $details) {
             ScrollView {
               Text(verbatim: item.detail).font(display.monospace).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)

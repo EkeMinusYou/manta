@@ -122,7 +122,7 @@ struct AutomationEditor: View {
       Hairline().padding(.horizontal, 26)
       footer
     }.frame(width: 560, height: 552).background(Color.mantaSurface)
-      .sheet(isPresented: $creatingBot) {
+      .mantaSheet(isPresented: $creatingBot) {
         NewBotView { bot in
           value.botID = bot.id
           creatingBot = false

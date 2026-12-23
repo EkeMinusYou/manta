@@ -284,7 +284,7 @@ struct ContentView: View {
         }
         .buttonStyle(PanelButton(selected: adjustingWidth))
         .help("読み幅を調整").accessibilityLabel("読み幅を調整")
-        .popover(isPresented: $adjustingWidth, arrowEdge: .bottom) {
+        .mantaPopover(isPresented: $adjustingWidth, arrowEdge: .bottom) {
           ReadingWidthPopover()
         }
         ForEach(DetailTab.allCases) { tab in
@@ -378,7 +378,7 @@ private struct PanelDivider: View {
           }
           .onTapGesture(count: 2, perform: reset)
           .simultaneousGesture(
-            DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            DragGesture(minimumDistance: 3, coordinateSpace: .named("windowContent"))
               .updating($dragging) { _, active, _ in active = true }
               .onChanged { drag($0.translation.width, false) }
               .onEnded { drag($0.translation.width, true) }

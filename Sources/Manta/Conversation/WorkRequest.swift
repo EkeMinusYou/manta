@@ -125,7 +125,7 @@ struct WorkRequest: View {
     }
     .padding(.horizontal, 24).padding(.top, 18).padding(.bottom, 20)
     .frame(width: 500).background(Color.mantaSurface)
-    .sheet(isPresented: $creatingBot) {
+    .mantaSheet(isPresented: $creatingBot) {
       NewBotView { bot in
         chosen = bot.id
         creatingBot = false

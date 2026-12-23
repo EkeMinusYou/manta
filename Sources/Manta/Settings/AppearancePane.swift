@@ -63,6 +63,17 @@ struct AppearancePane: View {
         FontChoice(label: "アプリのフォント", placeholder: "システムフォント", name: value.appFont)
       }
       HStack {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("画面全体の倍率")
+          Text("⌃＋  /  ⌃−  /  ⌃0 で標準に戻す").font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+        }
+        Spacer()
+        NumberField(
+          label: "画面全体の倍率", value: value.zoomPercent, range: DisplayPreferences.zoomRange,
+          step: 10, unit: "%"
+        ).frame(width: 161)
+      }.padding(.top, 15)
+      HStack {
         Text("画面の文字サイズ")
         Spacer()
         NumberField(

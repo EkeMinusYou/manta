@@ -31,7 +31,7 @@ struct ConnectionsView: View {
       Label("外部サービスへの送信や承認、予定の変更は行いません。", systemImage: "lock")
         .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
     }
-    .sheet(item: $editing) { connection in
+    .mantaSheet(item: $editing) { connection in
       ConnectionEditor(value: connection).environmentObject(hub).presentationSizing(.fitted)
     }
     .alert("接続を解除しますか？", isPresented: Binding(

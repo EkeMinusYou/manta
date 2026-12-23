@@ -87,7 +87,7 @@ struct BotRequest: View {
     }
     .padding(.horizontal, 24).padding(.top, 18).padding(.bottom, 20)
     .frame(width: 532).background(Color.mantaSurface)
-    .sheet(isPresented: $adding) {
+    .mantaSheet(isPresented: $adding) {
       NewBotView { bot in
         if !bot.main.accountID.isEmpty { selected.insert(bot.id) }
         adding = false

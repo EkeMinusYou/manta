@@ -89,7 +89,7 @@ struct AutomationPanel: View {
         }
       }.padding(.horizontal, 17).padding(.vertical, 20)
     }
-    .sheet(item: $editing) { value in
+    .mantaSheet(item: $editing) { value in
       AutomationEditor(value: value, scheduler: scheduler)
     }
   }

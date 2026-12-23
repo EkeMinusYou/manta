@@ -20,7 +20,7 @@ struct ProfileSwitcher: View {
           store.openSettings(.profiles)
         }
       }
-      .sheet(isPresented: $adding) {
+      .mantaSheet(isPresented: $adding) {
         ProfileForm(profile: nil) { name, symbol in
           try controller.create(name: name, symbol: symbol)
         }
@@ -269,13 +269,13 @@ struct ProfileSettingsPane: View {
         }
       }
       .onAppear(perform: loadKnowledge)
-      .sheet(isPresented: $editingProfile) {
+      .mantaSheet(isPresented: $editingProfile) {
         ProfileForm(profile: profile) { name, symbol in
           try controller.update(id: profile.id, name: name, symbol: symbol)
         }
         .presentationSizing(.fitted)
       }
-      .sheet(item: $editingNote) { editing in
+      .mantaSheet(item: $editingNote) { editing in
         SharedNoteEditor(note: editing.note, initial: editing.baseline, saved: loadKnowledge)
           .presentationSizing(.fitted)
       }

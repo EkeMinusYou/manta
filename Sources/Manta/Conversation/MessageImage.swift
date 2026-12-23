@@ -157,7 +157,7 @@ struct MessageImageView: View {
       thumbnail = image
       failed = image == nil
     }
-    .sheet(isPresented: $expanded) {
+    .mantaSheet(isPresented: $expanded) {
       EnlargedMessageImage(reference: reference, directory: directory, thumbnail: thumbnail)
     }
   }

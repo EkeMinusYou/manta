@@ -104,7 +104,7 @@ struct DropdownButton<Content: View>: View {
     .accessibilityLabel(label).accessibilityValue(detail.map { value + " " + $0 } ?? value)
     .help(value.isEmpty ? label : value)
     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-    .popover(isPresented: $presented, arrowEdge: .bottom) {
+    .mantaPopover(isPresented: $presented, arrowEdge: .bottom) {
       content(width)
         .lineLimit(nil).foregroundStyle(Color.mantaInk).background(Color.mantaSurface)
         .presentationBackground(Color.mantaSurface)

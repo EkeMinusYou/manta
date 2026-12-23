@@ -64,7 +64,7 @@ struct MemoryPanel: View {
       }
       upkeep.overlay(alignment: .top) { if hasMore { Hairline() } }
     }
-    .sheet(item: $editing) { target in
+    .mantaSheet(item: $editing) { target in
       NoteEditor(target: target, initial: target.isSoul ? store.soul : store.memory)
     }
     .alert(
@@ -153,13 +153,13 @@ struct MemoryPanel: View {
             .frame(width: 30, height: 24)
         }.contentShape(Rectangle())
       }.buttonStyle(.plain).help("整理の頻度を設定").accessibilityHint("整理の頻度を設定")
-        .popover(isPresented: $showUpkeep) { UpkeepOptions(bot: bot) }
+        .mantaPopover(isPresented: $showUpkeep) { UpkeepOptions(bot: bot) }
       if store.upkeepResult.isEmpty {
         Button("今すぐ整理") { store.tidy() }.buttonStyle(.manta(.link)).padding(.leading, 22)
       } else {
         Button("前回の整理結果を見る") { showResult = true }
           .buttonStyle(.manta(.link)).padding(.leading, 22)
-          .popover(isPresented: $showResult) {
+          .mantaPopover(isPresented: $showResult) {
             Text(store.upkeepResult).font(display.ui(14)).lineSpacing(5)
               .textSelection(.enabled).padding(20).frame(width: 305)
           }

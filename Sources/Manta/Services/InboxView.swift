@@ -182,7 +182,7 @@ struct RelatedItems: View {
         DeskNote("前回の確認　" + last.workTimestamp)
       }
     }
-    .sheet(isPresented: $share) {
+    .mantaSheet(isPresented: $share) {
       ShareReference(item: item, event: hub.matching(item).first { $0.kind == .event })
     }
   }

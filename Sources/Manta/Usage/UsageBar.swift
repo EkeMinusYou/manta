@@ -31,7 +31,7 @@ struct UsageBar: View {
         }
         .buttonStyle(PanelButton())
         .help("使用量の内訳を開く")
-        .popover(item: $selected, arrowEdge: .bottom) { account in
+        .mantaPopover(item: $selected, arrowEdge: .bottom) { account in
           UsageDetails(usage: usage, accountID: account.id)
         }
         Hairline(vertical: true).frame(height: 16)

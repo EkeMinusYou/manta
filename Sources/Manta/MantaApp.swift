@@ -52,9 +52,12 @@ private struct MantaWindow: View {
         .accessibilityHidden(store.showsSettings)
       if store.showsSettings { SettingsView() }
     }
-    .frame(minWidth: 860, minHeight: 600)
+    .coordinateSpace(name: "windowContent")
+    .interfaceZoom(store.appearance.zoomFactor)
+    .frame(minWidth: max(860, 740 * store.appearance.zoomFactor),
+           minHeight: max(600, 500 * store.appearance.zoomFactor))
     .ignoresSafeArea(.container, edges: .top)
-    .sheet(item: $store.sheet) { sheet in
+    .mantaSheet(item: $store.sheet) { sheet in
       Group {
         switch sheet {
         case .newBot: NewBotView()
@@ -107,6 +110,12 @@ private struct MantaCommands: Commands {
       Button("戻る") { store.goBack() }.keyboardShortcut("[")
         .disabled(store.sheet != nil || store.showsSettings || store.backStack.isEmpty)
       Divider()
+      ForEach(InterfaceZoom.allCases, id: \.self) { action in
+        Button(action.title) { store.zoom(action) }
+          .keyboardShortcut(action.key, modifiers: .control)
+          .disabled(action.applying(to: store.appearance.zoomPercent) == store.appearance.zoomPercent)
+      }
+      Divider()
       Button("画面の文字を大きくする") { scale(by: 5) }
         .keyboardShortcut("=")
         .disabled(store.appearance.uiScale >= DisplayPreferences.uiScales.upperBound)
@@ -147,10 +156,18 @@ private struct ErrorAlert: ViewModifier {
 final class Delegate: NSObject, NSApplicationDelegate {
   private var profiles: ProfileController?
   private var timer: Timer?
+  private var zoomMonitor: Any?
 
   func start(_ profiles: ProfileController) {
     guard timer == nil else { return }
     self.profiles = profiles
+    zoomMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let store = self?.profiles?.active,
+        let action = InterfaceZoom.shortcut(event.charactersIgnoringModifiers, flags: event.modifierFlags)
+      else { return event }
+      store.zoom(action)
+      return nil
+    }
     profiles.tick(refreshServices: true)
     timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
       Task { @MainActor in profiles.tick(refreshServices: NSApp.isActive) }
@@ -159,6 +176,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func applicationWillTerminate(_ notification: Notification) {
+    if let zoomMonitor { NSEvent.removeMonitor(zoomMonitor) }
     timer?.invalidate()
     profiles?.stop()
   }

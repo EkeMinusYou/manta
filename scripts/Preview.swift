@@ -77,6 +77,11 @@ enum Preview {
     try render(SettingsView(), store, "projects", 1120, 740)
     store.settingsPage = .appearance
     try render(SettingsView(), store, "appearance", 1120, 740)
+    let beforeZoom = store.appearance
+    store.zoom(.increase)
+    try render(SettingsView(), store, "zoom-settings", 1280, 900)
+    try render(SettingsView(), store, "zoom-settings-compact", 860, 600, dark: true)
+    store.setAppearance(beforeZoom)
     try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat", 1120, 740)
     var colors = DisplayPreferences()
     try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-standard", 1120, 740)
@@ -732,6 +737,7 @@ enum Preview {
     let frame = NSRect(x: 0, y: 0, width: width, height: height)
     let content = view.environmentObject(store).environmentObject(store.services)
       .environmentObject(store.scheduler).mantaStyle(store.appearance)
+      .interfaceZoom(store.appearance.zoomFactor)
       .frame(width: width, height: height).background(Color(nsColor: .windowBackgroundColor))
       .environment(\.locale, Locale(identifier: "ja_JP"))
       .environment(\.colorScheme, store.appearance.scheme ?? (dark ? .dark : .light))

@@ -52,6 +52,9 @@ struct DisplayPreferences: Codable, Equatable {
   var accent = Accent.teal
   var appFont = ""
   var uiScale = 100
+  var zoomPercent = 100
+  var zoomFactor: CGFloat { CGFloat(zoomPercent) / 100 }
+  static let zoomRange = 80...140
   var reduceEffects = false
   var font = ""
   var codeFont = ""
@@ -99,6 +102,7 @@ struct DisplayPreferences: Codable, Equatable {
     theme = read(.theme, theme)
     accent = read(.accent, accent)
     appFont = read(.appFont, appFont)
+    zoomPercent = number(.zoomPercent, zoomPercent, Self.zoomRange)
     uiScale = number(.uiScale, uiScale, Self.uiScales)
     reduceEffects = read(.reduceEffects, reduceEffects)
     font = read(.font, font)

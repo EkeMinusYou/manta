@@ -127,6 +127,15 @@ extension Preview {
     try screen("today", .dashboard)
     try render(ContentView(), store, "desk-monitor", 1920, 1080, dark: true)
     try screen("chat", .chat)
+    for percent in [80, 110, 140] {
+      var display = store.appearance
+      display.zoomPercent = percent
+      store.setAppearance(display)
+      try render(ContentView(), store, "desk-zoom-\(percent)", 1440, 900)
+      try render(ContentView(), store, "desk-zoom-\(percent)-compact",
+                 max(860, 740 * display.zoomFactor), max(600, 500 * display.zoomFactor), dark: true)
+    }
+    store.zoom(.reset)
     let approval = try store.proposeHandoff(project: "web", task: "ログインできない理由と、再試行の手順が分かるか確認して。", origin: q)
     store.pending.append(approval)
     try screen("handoff", .chat)

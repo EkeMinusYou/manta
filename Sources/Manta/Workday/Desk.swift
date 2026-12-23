@@ -54,7 +54,7 @@ struct DeskHeader: View {
       Button { adjustingWidth.toggle() } label: { Image(systemName: "arrow.left.and.right") }
         .buttonStyle(PanelButton(selected: adjustingWidth)).help("読み幅を調整")
         .accessibilityLabel("読み幅を調整")
-        .popover(isPresented: $adjustingWidth, arrowEdge: .bottom) { ReadingWidthPopover() }
+        .mantaPopover(isPresented: $adjustingWidth, arrowEdge: .bottom) { ReadingWidthPopover() }
       Button { agenda.toggle() } label: {
         Label(agenda ? "予定を隠す" : "予定と並べる", systemImage: "calendar")
       }.buttonStyle(.manta(.link)).help(agenda ? "予定を隠す" : "予定と並べる")
@@ -116,7 +116,7 @@ private struct ChatMemoryButton: View {
     }
     .buttonStyle(PanelButton(selected: showingMemory))
     .help("\(bot.name) の人格と記憶")
-    .popover(isPresented: $showingMemory, arrowEdge: .bottom) {
+    .mantaPopover(isPresented: $showingMemory, arrowEdge: .bottom) {
       MemoryPanel(bot: bot).frame(width: 360, height: 430).background(Color.mantaInspector)
     }
     .onChange(of: store.historyJump) {
