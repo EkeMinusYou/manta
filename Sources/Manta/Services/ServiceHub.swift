@@ -121,6 +121,16 @@ final class ServiceHub: ObservableObject {
     tokens[connection.id] != nil || connections.contains { $0.id == connection.id && $0.keepLogin }
   }
 
+  func desktopClient(for value: ServiceConnection) -> DesktopClient? {
+    for item in connections where item.kind == value.kind && item.serviceRoot == value.serviceRoot {
+      guard let id = item.oauthClientID, value.oauthClientID == nil || value.oauthClientID == id else { continue }
+      if value.kind != .calendar { return DesktopClient(client_id: id, client_secret: nil) }
+      if let login = tokens[item.id] ?? (item.keepLogin ? try? credentials.read(item) : nil),
+         let grant = try? BrowserGrant.load(login, for: item) { return grant.app }
+    }
+    return nil
+  }
+
   var gitHubClientID: String? {
     if let gitHubApp { return gitHubApp.clientID }
     let ids = Set(connections.compactMap { $0.gitHubAccount?.clientID })
@@ -137,11 +147,12 @@ final class ServiceHub: ObservableObject {
   }
 
   @discardableResult
-  func configure(_ input: ServiceConnection, token: String, grant: GitHubGrant? = nil) throws -> ServiceConnection {
+  func configure(_ input: ServiceConnection, token: String, grant: GitHubGrant? = nil,
+                 browserGrant: BrowserGrant? = nil) throws -> ServiceConnection {
     guard readable else { throw MantaError("サービス設定を読み込めません。") }
     let value = try input.validated()
     guard !renewing.contains(value.id) else {
-      throw MantaError("GitHub の認証情報を更新しています。少し待ってから保存してください。")
+      throw MantaError("認証情報を更新しています。少し待ってから保存してください。")
     }
     let prior = connections.first { $0.id == value.id }
     if let prior, prior.identity != value.identity {
@@ -149,14 +160,17 @@ final class ServiceHub: ObservableObject {
     }
     let supplied = token.trimmingCharacters(in: .whitespacesAndNewlines)
     let login: String
-    if let grant {
+    if let browserGrant {
+      guard grant == nil, supplied.isEmpty, value.oauthClientID != nil else { throw MantaError("認証方法を確認してください。") }
+      login = try browserGrant.stored()
+    } else if let grant {
       guard supplied.isEmpty, value.gitHubAccount == grant.account else { throw GitHubAccount.mismatch }
       login = try grant.stored()
     } else if !supplied.isEmpty {
-      guard value.gitHubAccount == nil else { throw MantaError("OAuth とトークンは同時に使用できません。") }
+      guard value.gitHubAccount == nil, value.oauthClientID == nil else { throw MantaError("OAuth とトークンは同時に使用できません。") }
       login = supplied
     } else {
-      guard let prior, prior.gitHubAccount == value.gitHubAccount else {
+      guard let prior, prior.oauthClientID == value.oauthClientID, prior.gitHubAccount == value.gitHubAccount else {
         throw MantaError(value.gitHubAccount == nil ? "認証情報を入力してください。" : "GitHub でログインしてください。")
       }
       if let current = tokens[value.id] { login = current }
@@ -164,6 +178,7 @@ final class ServiceHub: ObservableObject {
       else { throw MantaError(value.gitHubAccount == nil ? "認証情報を入力してください。" : "GitHub でログインしてください。") }
     }
     guard !login.isEmpty else { throw MantaError("認証情報を入力してください。") }
+    if value.oauthClientID != nil { _ = try BrowserGrant.load(login, for: value) }
     if let account = value.gitHubAccount { _ = try GitHubGrant.load(login, for: account) }
     var next = preferences
     if let index = next.connections.firstIndex(where: { $0.id == value.id }) {
@@ -256,10 +271,30 @@ final class ServiceHub: ObservableObject {
     if let token = tokens[key] { login = token }
     else if connection.keepLogin {
       login = try await Task.detached { [credentials] in try credentials.read(connection) }.value
+    } else if connection.oauthClientID != nil {
+      throw ServiceFailure(message: "接続を編集してログインしてください。")
     } else if connection.gitHubAccount != nil {
       throw ServiceFailure(message: "接続を編集して GitHub にログインしてください。")
     } else {
       throw ServiceFailure(message: "接続を編集して今回の認証情報を入力してください。")
+    }
+    if connection.oauthClientID != nil {
+      try Task.checkCancellation()
+      var grant = try BrowserGrant.load(login, for: connection)
+      if grant.expires.timeIntervalSince(now) < 90 {
+        renewing.insert(key)
+        defer { renewing.remove(key) }
+        let oauth = try BrowserOAuth(connection, app: grant.app)
+        grant = try await oauth.exchange(.renew(grant.refresh), transport: transport)
+        guard revisions[key] == revision, !Task.isCancelled else { throw CancellationError() }
+        tokens[key] = try grant.stored()
+        if connection.keepLogin { pendingWrites.insert(key) }
+      }
+      if pendingWrites.contains(key), let updated = tokens[key] {
+        try credentials.store(updated, connection)
+        pendingWrites.remove(key)
+      }
+      return grant.access
     }
     guard let account = connection.gitHubAccount else { return login }
     try Task.checkCancellation()

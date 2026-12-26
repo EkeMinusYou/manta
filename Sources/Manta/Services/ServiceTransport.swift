@@ -75,7 +75,7 @@ struct ServiceClient {
     }
     var request = URLRequest(url: url)
     if connection.kind == .slack && path == "auth.test" { request.httpMethod = "POST" }
-    let prefix = connection.kind == .gitea ? "token " : "Bearer "
+    let prefix = connection.kind == .gitea && connection.oauthClientID == nil ? "token " : "Bearer "
     request.setValue(prefix + value, forHTTPHeaderField: "Authorization")
     let accept = connection.kind == .github ? "application/vnd.github+json" : "application/json"
     request.setValue(accept, forHTTPHeaderField: "Accept")
@@ -91,6 +91,8 @@ struct ServiceClient {
     let exhausted = github && response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
     switch response.statusCode {
     case 200..<300: break
+    case 401 where connection.oauthClientID != nil:
+      throw ServiceFailure(message: "接続を編集してログインし直してください。")
     case 401 where connection.gitHubAccount != nil:
       throw ServiceFailure(message: "GitHub の認証が切れました。接続を編集してログインし直してください。")
     case 403 where github && response.value(forHTTPHeaderField: "X-GitHub-SSO") != nil:

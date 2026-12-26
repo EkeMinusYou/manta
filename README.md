@@ -143,9 +143,9 @@ Codex は子スレッドの累計、Claude Code と agy はタスクごとの報
 | 接続先 | 入力する対象と認証情報 | Manta で見える範囲 |
 | --- | --- | --- |
 | [GitHub](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) | GitHub App の OAuth または本人情報と対象の PR を読める個人トークン。確認範囲は「アカウント全体」か「個別に指定」 | 開いている PR のうち自分に直接届いたレビュー依頼 |
-| [Gitea](https://docs.gitea.com/api/operations/repo-list-pull-requests/) | HTTPS のサーバー URL、`owner/repository` と本人情報、リポジトリ、PR を読めるトークン | 自分に直接届いたレビュー依頼。依頼先が返らない場合は要確認 |
-| [Google Calendar](https://developers.google.com/workspace/calendar/api/v3/reference/events/list) | `primary` またはカレンダー ID と、予定を読めるアクセストークンか更新用の OAuth JSON | 今日から7日分。辞退・取り消しを除く。会議の準備を別途予約できる |
-| [Slack](https://docs.slack.dev/reference/methods/conversations.history/) | チャンネル ID と対象の履歴を読めるユーザートークン | 直近7日間の投稿と[スレッド](https://docs.slack.dev/reference/methods/conversations.replies/)から未返信のメンションを抽出。自分の投稿を「相手待ち」に追加できる |
+| [Gitea](https://docs.gitea.com/api/operations/repo-list-pull-requests/) | HTTPS のサーバー URL、`owner/repository` と OAuth ログイン | 自分に直接届いたレビュー依頼。依頼先が返らない場合は要確認 |
+| [Google Calendar](https://developers.google.com/workspace/calendar/api/v3/reference/events/list) | `primary` またはカレンダー ID と、Google の OAuth ログイン | 今日から7日分。辞退・取り消しを除く。会議の準備を別途予約できる |
+| [Slack](https://docs.slack.dev/reference/methods/conversations.history/) | チャンネル ID とユーザーの OAuth ログイン | 直近7日間の投稿と[スレッド](https://docs.slack.dev/reference/methods/conversations.replies/)から未返信のメンションを抽出。自分の投稿を「相手待ち」に追加できる |
 
 ### GitHub に OAuth で接続する
 
@@ -175,7 +175,17 @@ Client ID を組み込まない場合も、Mac 上の保存済みの GitHub App 
 
 GitHub App を登録せずに使うには「トークン」を選びます。以前のトークン接続は維持されます。[組織ごとにトークンを分けている場合](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)は、それぞれを別の接続として追加します。同じアカウントで重複した依頼は一件にまとめます。組織の結果が欠ける場合は、対象リポジトリの権限と [SSO 承認](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api)を確認してください。
 
-Google の更新用 JSON は `client_id` と `refresh_token` を含む形式です。必要に応じて `client_secret` も指定できます。トークンは既定で今回の起動中だけ使い、明示的に選択した場合にキーチェーンに保存します。
+### Google Calendar、Slack、Gitea に OAuth で接続する
+
+「サービス連携」で接続を追加し、ブラウザで承認してから「保存して確認」を押します。新規接続は OAuth が初期選択です。既存のトークン接続は「編集」で OAuth に切り替えられます。保存前にキャンセルすると元の設定が残ります。
+
+- [Google Calendar](https://developers.google.com/identity/protocols/oauth2/native-app) は Google Cloud で Calendar API を有効にし、対象ユーザーと同意画面を設定します。デスクトップ アプリの OAuth クライアントを作成し、ダウンロードした JSON を Manta で選択します。予定の読み取りのみを要求します。
+- [Slack](https://docs.slack.dev/authentication/using-pkce/) は Slack App の PKCE を有効にし、`http://localhost:53687/oauth/callback` を Redirect URL に登録します。PKCE の有効化は元に戻せないため、専用アプリを推奨します。Client ID を入力してログインします。ユーザーの履歴読み取り権限（channels、groups、im、mpim）を要求します。チャンネル ID は Manta での取得範囲です。
+- [Gitea](https://docs.gitea.com/development/oauth2-provider) はサーバーの設定から非機密の OAuth2 アプリを登録します。`http://127.0.0.1:53687/oauth/callback` を登録し、Client ID を入力します。読み取り権限は `read:user` と `read:repository` です。
+
+Google、Slack、Gitea の認証中のみ、この Mac のループバックで応答を待ちます。保存済みの接続があれば同一プロフィールの同じサービス・サーバーでクライアント設定を再利用できます。ログインは接続ごとに行い、取得時に有効期限が近ければ更新します。接続解除後もサービス側の承認は残ります。必要に応じて各サービスで取り消してください。
+
+手動入力で使える Google の更新用 JSON は `client_id` と `refresh_token` を含む形式です。必要に応じて `client_secret` も指定できます。トークンは既定で今回の起動中だけ使い、明示的に選択した場合にキーチェーンに保存します。
 
 起動時に取得し、アプリが前面にある間は約5分ごとに再確認します。左下の「サービス連携」から手動でも更新できます。一部しか確認できない場合や取得に失敗した場合は「…」「要確認」や警告を表示します。レビューの提出、Slack の送信、予定の出欠変更は元のサービスで行います。「返信不要」はこの Mac だけに反映され、取り消せます。
 

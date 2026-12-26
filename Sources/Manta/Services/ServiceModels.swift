@@ -41,6 +41,7 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
   var allGitHubRepositories: Bool?
   // Only public identifiers are part of the connection. Older connections use manual tokens.
   var gitHubAccount: GitHubAccount?
+  var oauthClientID: String?
 
   static func draft(for kind: ServiceKind) -> Self {
     switch kind {
@@ -85,6 +86,11 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
     value.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     value.server = kind == .gitea ? server.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     guard !value.name.isEmpty else { throw MantaError("接続の表示名を入力してください。") }
+    if let id = oauthClientID {
+      guard kind != .github, id.range(of: #"^[A-Za-z0-9._-]{1,256}\z"#, options: .regularExpression) != nil else {
+        throw MantaError("OAuth の Client ID を確認してください。")
+      }
+    }
     if let account = gitHubAccount {
       guard kind == .github, account.valid else {
         throw MantaError("GitHub の接続方法とアカウントを確認してください。")

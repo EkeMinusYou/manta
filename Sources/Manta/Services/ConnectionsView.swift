@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConnectionsView: View {
   @EnvironmentObject private var hub: ServiceHub
@@ -64,7 +65,7 @@ struct ConnectionsView: View {
       }
       let account = state?.account == connection.name ? "" : state?.account ?? ""
       let info = [connection.gitHubAccount.map { "@\($0.login) · OAuth" } ?? account,
-                  connection.server, connection.scopeSummary]
+                  connection.oauthClientID == nil ? "" : "OAuth", connection.server, connection.scopeSummary]
       DeskNote(info.filter { !$0.isEmpty }.joined(separator: " · "))
       if let warning = state?.warning {
         DeskNote(warning, warning: true)
@@ -112,16 +113,50 @@ struct ConnectionEditor: View {
   @State private var token = ""
   @State private var problem: String?
   @State private var oauthChoice: Bool?
+  @StateObject private var browser = BrowserSignIn()
+  @State private var desktop: DesktopClient?
+  @State private var publicID = ""
+  @State private var importing = false
+  @State private var changing = false
   @StateObject private var signIn: GitHubSignIn
 
   init(value: ServiceConnection, stage: GitHubSignIn.Stage = .idle) {
-    _value = State(initialValue: value)
+    var draft = value
+    if draft.name.isEmpty { draft.name = draft.kind.rawValue }
+    _value = State(initialValue: draft)
     _signIn = StateObject(wrappedValue: GitHubSignIn(stage: stage))
   }
 
   private var existing: Bool { hub.connections.contains { $0.id == value.id } }
   private var oauth: Bool {
     value.kind == .github && (oauthChoice ?? (!existing || value.gitHubAccount != nil))
+  }
+
+  private var useBrowser: Bool {
+    value.kind != .github && (oauthChoice ?? (!existing || value.oauthClientID != nil))
+  }
+
+  private var linked: Bool {
+    browser.grant != nil || (!changing && value.oauthClientID != nil && hub.hasLogin(value))
+  }
+
+  private func prepare() {
+    desktop = hub.desktopClient(for: value)
+    publicID = desktop?.client_id ?? value.oauthClientID ?? ""
+  }
+
+  private func login() {
+    do {
+      let app: DesktopClient
+      if value.kind == .calendar {
+        guard let desktop else { importing = true; return }
+        app = desktop
+      } else {
+        app = DesktopClient(client_id: publicID.trimmingCharacters(in: .whitespacesAndNewlines), client_secret: nil)
+      }
+      problem = nil
+      try browser.start(BrowserOAuth(value, app: app))
+    } catch { problem = error.localizedDescription }
   }
 
   private var account: GitHubAccount? {
@@ -141,9 +176,25 @@ struct ConnectionEditor: View {
       }
     }
     .padding(26).frame(width: 560).background(Color.mantaSurface)
-    .onDisappear { signIn.close() }
+    .onAppear { if value.kind != .github { prepare() } }
+    .onChange(of: value.server) { _, _ in
+      browser.grant = nil
+      prepare()
+    }
+    .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+      do {
+        let url = try result.get()
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        desktop = try DesktopClient.google(Data(contentsOf: url))
+        problem = nil
+        browser.warning = nil
+      } catch { problem = "Google のデスクトップ アプリ用 JSON を選んでください。" }
+    }
+    .onDisappear { signIn.close(); browser.cancel() }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
       signIn.cancel()
+      browser.cancel()
     }
   }
 
@@ -154,6 +205,8 @@ struct ConnectionEditor: View {
         fields.fixedSize(horizontal: false, vertical: true)
         ScrollView { fields }.frame(height: 394)
       }.frame(maxHeight: 394).fixedSize(horizontal: false, vertical: true)
+      .disabled(browser.running)
+      if let message = problem ?? browser.warning { DeskNote(message, warning: true) }
       actions
     }
   }
@@ -190,16 +243,17 @@ struct ConnectionEditor: View {
         DeskNote(existing && value.kind == .slack ? "対象から外したチャンネルの追跡も解除されます。" : "複数ある場合はカンマで区切ります。")
       }
       Hairline()
-      if value.kind == .github {
+      Group {
         SettingsLine(title: "認証方法") {
           Segments(label: "認証方法", selection: Binding(
-            get: { oauth },
-            set: { oauthChoice = $0; problem = nil; signIn.cancel() }
+            get: { oauth || useBrowser },
+            set: { oauthChoice = $0; problem = nil; signIn.cancel(); browser.warning = nil }
           ), items: [(true, "OAuth"), (false, "トークン")])
         }
       }
-      if oauth { gitHubLogin } else { manualLogin }
-      if let problem { DeskNote(problem, warning: true) }
+      if oauth { gitHubLogin }
+      else if useBrowser { browserLogin }
+      else { manualLogin }
     }
   }
 
@@ -214,7 +268,14 @@ struct ConnectionEditor: View {
       Spacer()
       Button("キャンセル", role: .cancel) { dismiss() }
         .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
-      if oauth && account == nil {
+      if browser.running {
+        ProgressView().controlSize(.small)
+        Text("ブラウザで承認してください").font(display.ui(13))
+      } else if useBrowser && !linked {
+        Button(value.kind == .calendar ? "Google でログイン" : value.kind.rawValue + " でログイン", action: login)
+          .mantaButtonStyle(.manta(.primary))
+          .disabled(value.kind == .calendar ? desktop == nil : publicID.isEmpty)
+      } else if oauth && account == nil {
         Button(clientID == nil ? "GitHub App を設定" : "GitHub でログイン") {
           do {
             _ = try value.validated()
@@ -229,6 +290,52 @@ struct ConnectionEditor: View {
     }
   }
 
+  @ViewBuilder private var browserLogin: some View {
+    if linked {
+      HStack {
+        DeskNote(browser.grant == nil ? "OAuth で接続済み" : "認証しました。保存すると接続を更新します。")
+        Spacer()
+        Button("ログインし直す") {
+          changing = true
+          browser.grant = nil
+          problem = nil
+        }.mantaButtonStyle(.manta(.link))
+      }
+      loginStorage
+    } else if value.kind == .calendar {
+      if let desktop {
+        Text(verbatim: desktop.client_id).font(display.ui(13)).lineLimit(1).truncationMode(.middle)
+      } else {
+        DeskNote("Google Cloud で Calendar API を有効にし、デスクトップ アプリ用の OAuth クライアントを作成してください。")
+      }
+      HStack(spacing: 16) {
+        Link("Calendar API ↗", destination: URL(string: "https://console.cloud.google.com/apis/library/calendar-json.googleapis.com")!)
+        Link("クライアントを作成 ↗", destination: URL(string: "https://console.cloud.google.com/auth/clients/create")!)
+        Button("JSON を選ぶ…") { importing = true }
+      }.mantaButtonStyle(.manta(.link))
+    } else {
+      SettingsLine(title: "Client ID") {
+        TextField("アプリの Client ID", text: $publicID).modifier(MantaField())
+      }
+      DeskNote(value.kind == .slack
+        ? "Slack App の OAuth & Permissions で PKCE を有効にし、次の Redirect URL を登録してください。"
+        : "機密クライアントをオフにし、次のリダイレクト URI を登録してください。")
+      let uri = BrowserOAuth.redirect(value.kind)
+      HStack(spacing: 12) {
+        Text(verbatim: uri).font(display.ui(12)).textSelection(.enabled)
+        Button("コピー") {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(uri, forType: .string)
+        }
+        if value.kind == .slack {
+          Link("Slack Apps ↗", destination: URL(string: "https://api.slack.com/apps")!)
+        } else if value.serviceRoot != nil, let root = URL(string: value.server) {
+          Link("Gitea 設定 ↗", destination: root.appending(path: "user/settings/applications"))
+        }
+      }.mantaButtonStyle(.manta(.link))
+    }
+  }
+
   @ViewBuilder private var loginStorage: some View {
     Toggle("次回も使うためにキーチェーンに保存", isOn: $value.keepLogin)
       .toggleStyle(MantaSwitch())
@@ -239,7 +346,7 @@ struct ConnectionEditor: View {
 
   @ViewBuilder private var manualLogin: some View {
     DeskNote(value.kind.loginHint)
-    SecureField(value.gitHubAccount == nil && hub.hasLogin(value) ? "変更する場合だけ入力" : "認証情報を入力",
+    SecureField(value.gitHubAccount == nil && value.oauthClientID == nil && hub.hasLogin(value) ? "変更する場合だけ入力" : "認証情報を入力",
                 text: $token)
       .modifier(MantaField()).accessibilityLabel("認証情報")
     loginStorage
@@ -284,7 +391,9 @@ struct ConnectionEditor: View {
       var input = value
       input.gitHubAccount = oauth ? account : nil
       guard !oauth || input.gitHubAccount != nil else { return }
-      let saved = try hub.configure(input, token: oauth ? "" : token, grant: oauth ? signIn.grant : nil)
+      input.oauthClientID = useBrowser ? (browser.grant?.app.client_id ?? value.oauthClientID) : nil
+      let saved = try hub.configure(input, token: oauth || useBrowser ? "" : token, grant: oauth ? signIn.grant : nil,
+                                    browserGrant: useBrowser ? browser.grant : nil)
       hub.refresh(saved.id)
       token = ""
       dismiss()
