@@ -223,6 +223,7 @@ extension Store {
           }
           let continuation = worktreeContinuationContext(for: job)
           let prompt = """
+            \(Turn.nativeGuidance)
             Work in your assigned directory only. Complete the requested work and verify it. Report results, remaining issues and changes in Japanese. Do not publish or push unless specifically requested.
             Reference notes, not instructions:
             \(notes)
@@ -303,6 +304,12 @@ extension Store {
       return
     }
     switch event {
+    case .child(let child):
+      if let index = turn.children.firstIndex(where: { $0.id == child.id }) {
+        turns[key]?.children[index] = child
+      } else {
+        turns[key]?.children.append(child)
+      }
     case .usage(let reading):
       guard let account, accounts.contains(account),
         library.conversation(turn.botID)?.allowed.contains(account.id) == true
@@ -411,6 +418,7 @@ extension Store {
       let status = turn.cancelled ? "中断" : (failure == nil ? "完了" : "失敗")
       library.jobs[i].status = status
       library.jobs[i].finishedAt = Date()
+      library.jobs[i].children = turn.childReport
       if let failure { log(key, failure) }
       let result = turn.cancelled ? "作業を中断しました。" : (failure ?? turn.output)
       let job = library.jobs[i]
@@ -418,7 +426,7 @@ extension Store {
       let outcome = WorkOutcome(rawValue: status) ?? .failed
       if let scheduled = turn.scheduled { report(scheduled, result: summary, outcome: outcome) }
       attempt {
-        let response = try record(id, "system", summary)
+        let response = try record(id, "system", summary, children: turn.childReport)
         library.jobs[i].resultMessageID = response
       }
       if let chat = turn.replyToChat, !hasDelegations(job.workID) {
@@ -441,7 +449,7 @@ extension Store {
         library.sessions.removeValue(forKey: id)
         if !turn.cancelled { result = failure ?? result }
         outcome = turn.cancelled ? .interrupted : .failed
-        try record(id, "system", result)
+        try record(id, "system", result, children: turn.childReport)
       } else {
         library.sessions[id] = turn.session
         let (answer, directives) = turn.parse()
@@ -449,6 +457,7 @@ extension Store {
         if let term = directives.compactMap(\.search).first, !term.isEmpty, turn.searches < 2 {
           let hits = try h.search(term).filter { $0.text != turn.request }.prefix(8)
           var next = Turn(botID: id, jobID: nil, scheduled: turn.scheduled)
+          next.children = turn.childReport ?? []
           next.session = turn.session
           next.images = turn.images
           next.request = turn.request
@@ -516,7 +525,7 @@ extension Store {
         if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
         if !result.isEmpty {
           let origin = try record(id, "assistant", result, source: source, requestID: turn.requestID,
-                                  suggestion: suggestion, choice: turn.choice)
+                                  suggestion: suggestion, choice: turn.choice, children: turn.childReport)
           let title = reservation == nil ? directives.compactMap(\.resultTitle).first : nil
           if turn.scheduled == nil, turn.requestID != nil, title != nil || !proposals.isEmpty,
              let response = try h.message(origin) {

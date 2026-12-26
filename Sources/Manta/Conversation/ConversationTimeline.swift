@@ -67,6 +67,7 @@ struct ConversationTimeline: View {
             let continued = index > 0 && !newDay && !pause && store.sourceMessageID != message.id
               && jobs[messages[index - 1].id] == nil && message.continuesAnswer(after: messages[index - 1])
             row(message, showsTime: !newDay && !pause, continued: continued)
+            if let rows = message.children { ChildProgress(rows: rows).padding(.leading, 44) }
             if let suggestion = message.suggestion, let request = message.requestID {
               ScheduleSuggestionLink(conversation: bot.id, messageID: request, suggestion: suggestion)
             }
@@ -81,6 +82,9 @@ struct ConversationTimeline: View {
           !unlinked.isEmpty
         {
           workLinks(unlinked)
+        }
+        if store.sourceMessageID == nil, let live = store.turns[bot.id], !live.children.isEmpty {
+          ChildProgress(rows: live.children).id(live.nonce).padding(.leading, 44)
         }
         if store.sourceMessageID == nil, store.busy, !store.activity.isEmpty {
           HStack(spacing: 9) {

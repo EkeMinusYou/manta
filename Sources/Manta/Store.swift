@@ -509,11 +509,11 @@ final class Store: ObservableObject {
   func record(
     _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil,
     requestID: String? = nil, suggestion: ScheduleSuggestion? = nil, choice: Choice? = nil,
-    messageID: String = UUID().uuidString
+    children: [NativeChild]? = nil, messageID: String = UUID().uuidString
   ) throws -> String
   {
     let message = Message(id: messageID, role: role, text: text, sourceID: source, quote: quote, requestID: requestID,
-                          suggestion: suggestion)
+                          suggestion: suggestion, children: children)
     let author = choice.flatMap { choice in
       library.conversation(id).map { AnswerAuthor(name: $0.name, choice: choice) }
     }

@@ -36,10 +36,12 @@ struct ClaudeTurn {
         wire.cancelWith(["type": "control_request", "request_id": UUID().uuidString,
                          "request": ["subtype": "interrupt"]])
         try wire.write(["type": "user", "message": ["role": "user", "content": content]])
+        let children = ChildRegistry(emit)
         var streamed = false
         var sessionID: String?
         while true {
             let message = try wire.read()
+            if children.claude(message) { continue }
             let type = str(message["type"])
             if let id = message["session_id"] as? String, id != sessionID {
                 sessionID = id
@@ -82,12 +84,13 @@ struct ClaudeTurn {
                 }
                 return
             default:
-                handleRequest(message)
+                let parent = str(message["parent_tool_use_id"])
+                handleRequest(message, prefix: children.label(parent))
             }
         }
     }
 
-    private func handleRequest(_ message: WireObject) {
+    private func handleRequest(_ message: WireObject, prefix: String = "") {
         guard str(message["type"]) == "control_request",
               let id = message["request_id"] as? String else { return }
         let request = dict(message["request"])
@@ -113,7 +116,7 @@ struct ClaudeTurn {
 
         if name == "AskUserQuestion" {
             let questions = input["questions"] as? [WireObject] ?? []
-            ask(questions) { answers in
+            ask(questions, prefix: prefix) { answers in
                 guard let answers else { answer(["behavior": "deny", "message": "No answer selected"]); return }
                 var updated = input
                 updated["answers"] = answers
@@ -124,7 +127,7 @@ struct ClaudeTurn {
 
         let detail = (try? wireString(input)) ?? ""
         let approval = WireApproval()
-        emit(.approval("\(name)\n\(detail)", ["今回のみ許可", "拒否"], { index in
+        emit(.approval(prefix + "\(name)\n\(detail)", ["今回のみ許可", "拒否"], { index in
             approval.reply {
                 if index == 0 { answer(["behavior": "allow", "updatedInput": input]) }
                 else { answer(["behavior": "deny", "message": "The user declined the request."]) }
@@ -132,18 +135,18 @@ struct ClaudeTurn {
         }))
     }
 
-    private func ask(_ questions: [WireObject], answers: [String: String] = [:],
+    private func ask(_ questions: [WireObject], prefix: String, answers: [String: String] = [:],
                      done: @escaping ([String: String]?) -> Void) {
         guard let question = questions.first else { done(answers); return }
         let title = str(question["question"])
         let labels = (question["options"] as? [WireObject] ?? []).map { str($0["label"]) }
         let approval = WireApproval()
-        emit(.approval(title, labels + ["スキップ"], { index in
+        emit(.approval(prefix + title, labels + ["スキップ"], { index in
             approval.reply {
                 guard let index, labels.indices.contains(index) else { done(nil); return }
                 var collected = answers
                 collected[title] = labels[index]
-                ask(Array(questions.dropFirst()), answers: collected, done: done)
+                ask(Array(questions.dropFirst()), prefix: prefix, answers: collected, done: done)
             }
         }))
     }

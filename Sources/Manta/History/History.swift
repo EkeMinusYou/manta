@@ -66,6 +66,9 @@ final class History {
                 CREATE TABLE IF NOT EXISTS answer_author (
                     answer_id TEXT PRIMARY KEY, author TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS native_children (
+                    owner_id TEXT PRIMARY KEY, report TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS schedule_suggestion (
                     answer_id TEXT PRIMARY KEY, suggestion TEXT NOT NULL
                 );
@@ -83,7 +86,7 @@ final class History {
     }
 
     func append(_ message: Message, author: AnswerAuthor? = nil) throws {
-        guard message.quote != nil || message.requestID != nil || message.suggestion != nil
+        guard message.quote != nil || message.requestID != nil || message.suggestion != nil || message.children != nil
         else { return try insert(message) }
         try transaction {
             if message.quote != nil {
@@ -99,6 +102,13 @@ final class History {
                 "INSERT INTO message_context(message_id, excerpt, request_id) SELECT ?, ?, ? WHERE changes() = 1",
                 [.text(message.id), message.quote.map(Value.text) ?? .null, message.requestID.map(Value.text) ?? .null]
             ) { _ in }
+            if let rows = message.children {
+                let data = try JSONEncoder().encode(rows)
+                _ = try query(
+                    "INSERT INTO native_children(owner_id, report) SELECT ?, ? WHERE changes() = 1",
+                    [.text(message.id), .text(String(decoding: data, as: UTF8.self))]
+                ) { _ in }
+            }
             guard message.role == "assistant", message.requestID != nil else { return }
             if let author {
                 let data = try JSONEncoder().encode(author)
@@ -303,8 +313,9 @@ final class History {
     private func messages(_ clause: String, _ values: [Value]) throws -> [Message] {
         try query("""
             SELECT id, date, role, text, source, message_context.excerpt, message_context.request_id,
-                   schedule_suggestion.suggestion
+                   schedule_suggestion.suggestion, native_children.report
             FROM conversation_message LEFT JOIN message_context ON message_context.message_id = id
+            LEFT JOIN native_children ON native_children.owner_id = id
             LEFT JOIN schedule_suggestion ON schedule_suggestion.answer_id = id
             """ + " " + clause, values) { row in
             Message(
@@ -315,6 +326,8 @@ final class History {
                 sourceID: Self.string(row, 4), quote: Self.string(row, 5), requestID: Self.string(row, 6),
                 suggestion: Self.string(row, 7).flatMap {
                     try? JSONDecoder().decode(ScheduleSuggestion.self, from: Data($0.utf8))
+                }, children: Self.string(row, 8).flatMap {
+                    try? JSONDecoder().decode([NativeChild].self, from: Data($0.utf8))
                 }
             )
         }

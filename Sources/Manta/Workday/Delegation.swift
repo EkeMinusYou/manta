@@ -16,6 +16,7 @@ struct Delegation: Identifiable, Codable, Equatable {
   var requestID: String?
   var resultID: String?
   var problemID: String?
+  var children: [NativeChild]?
   var blockedRequest: Bool?
 
   var guidance: String? {

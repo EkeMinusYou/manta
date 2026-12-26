@@ -96,6 +96,7 @@ struct Message: Codable, Identifiable, Hashable {
   var quote: String? = nil
   var requestID: String? = nil
   var suggestion: ScheduleSuggestion? = nil
+  var children: [NativeChild]? = nil
 }
 
 struct MessageReply: Equatable {
@@ -126,6 +127,7 @@ struct Job: Identifiable, Codable {
   var status = "準備中"
   var startedAt: Date?
   var finishedAt: Date?
+  var children: [NativeChild]?
   var log = ""
   var queued: [String] = []
   var path: String?

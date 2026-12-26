@@ -221,6 +221,11 @@ enum Preview {
     }
     store.setReadingWidth(.init(position: 72))
     store.viewport.width = 1680
+    let children = [NativeChild(id: "a", name: "仕様の調査", state: .completed, tokens: 1260),
+                    NativeChild(id: "b", name: "テストの確認", activity: "ファイルを確認中")]
+    let childView = ChildProgress(rows: children, expanded: true).padding(16).background(Color.mantaSurface)
+    try render(childView, store, "child-progress", 540, 240)
+    try render(childView, store, "child-compact", 288, 280, dark: true)
     let focusSample = HStack(spacing: 34) {
       ForEach([false, true], id: \.self) { keyboard in
         Button {} label: { Image(systemName: "xmark") }

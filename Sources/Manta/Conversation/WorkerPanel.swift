@@ -193,6 +193,7 @@ private struct WorkerCard: View {
           progress
         }.padding(.top, 4)
       }
+      ChildProgress(rows: store.turns[job.id]?.children ?? job.children ?? [])
       if !job.queued.isEmpty {
         Label("追加指示 \(job.queued.count) 件を待機中", systemImage: "clock")
           .foregroundStyle(Color.mantaMuted)

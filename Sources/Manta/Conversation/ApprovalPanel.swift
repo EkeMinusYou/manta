@@ -116,10 +116,13 @@ struct ApprovalPanel: View {
 
 extension Approval {
   var commandText: String? {
-    guard let data = try? JSONSerialization.jsonObject(with: Data(detail.utf8)) as? WireObject,
+    let parts = detail.split(separator: "\n", maxSplits: 1)
+    let child = parts.count == 2 && detail.hasPrefix("サブエージェント · ") ? String(parts[0]) : nil
+    let payload = child == nil ? detail : String(parts[1])
+    guard let data = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? WireObject,
       let command = data["command"] as? String
     else { return nil }
-    return [command, data["reason"] as? String].compactMap { $0 }.joined(separator: "\n")
+    return [child, command, data["reason"] as? String].compactMap { $0 }.joined(separator: "\n")
   }
 
   var primaryAnswer: Int? {

@@ -4,6 +4,7 @@ final class CodexTurn {
     private let wire: AgentWire
     private let authentication: CodexAuthentication?
     private let emit: (AgentEvent) -> Void
+    private lazy var children = ChildRegistry(emit)
     private var threadID = ""
     private var turnID: String?
     private var completion: WireObject?
@@ -66,6 +67,7 @@ final class CodexTurn {
             answerRequest(id: id, method: method, params: params)
             return
         }
+        children.codex(method, params, root: threadID)
         if let requestedThread = params["threadId"] as? String, requestedThread != threadID { return }
         switch method {
         case "account/rateLimits/updated":
@@ -108,12 +110,13 @@ final class CodexTurn {
     }
 
     private func answerRequest(id: Any, method: String, params: WireObject) {
-        if let requestedThread = params["threadId"] as? String, requestedThread != threadID {
+        if let requestedThread = params["threadId"] as? String, requestedThread != threadID, !children.active(requestedThread) {
             wire.reject(id, jsonRPC: false)
             return
         }
         let wire = self.wire
-        let detail = (try? wireString(params)) ?? ""
+        let prefix = children.label(str(params["threadId"]))
+        let detail = prefix + ((try? wireString(params)) ?? "")
         switch method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
             let offered: [String]
@@ -146,7 +149,7 @@ final class CodexTurn {
             }))
         case "item/tool/requestUserInput":
             let questions = params["questions"] as? [WireObject] ?? []
-            answerQuestions(questions) { answers in
+            answerQuestions(questions, prefix: prefix) { answers in
                 wire.answer(id, ["answers": answers], jsonRPC: false)
             }
         case "mcpServer/elicitation/request":
@@ -163,17 +166,17 @@ final class CodexTurn {
     }
 
     private func answerQuestions(_ questions: [WireObject],
-                                 answers: [String: WireObject] = [:],
+                                 prefix: String, answers: [String: WireObject] = [:],
                                  done: @escaping ([String: WireObject]) -> Void) {
         guard let question = questions.first else { done(answers); return }
         let labels = (question["options"] as? [WireObject] ?? []).map { str($0["label"]) }
         let approval = WireApproval()
-        emit(.approval(str(question["question"]), labels + ["スキップ"], { index in
+        emit(.approval(prefix + str(question["question"]), labels + ["スキップ"], { index in
             approval.reply {
                 var collected = answers
                 let answer = index.flatMap { labels.indices.contains($0) ? labels[$0] : nil }
                 collected[str(question["id"])] = ["answers": answer.map { [$0] } ?? []]
-                self.answerQuestions(Array(questions.dropFirst()), answers: collected, done: done)
+                self.answerQuestions(Array(questions.dropFirst()), prefix: prefix, answers: collected, done: done)
             }
         }))
     }

@@ -107,6 +107,7 @@ extension Store {
     guard var delegation = library.receipts?.first(where: { $0.id == key })?.delegations?
       .first(where: { $0.id == assignment.delegationID && $0.state == .running }),
       delegation.botID == turn.botID else { return }
+    delegation.children = turn.childReport
     var outcome: WorkOutcome = turn.cancelled ? .interrupted : .completed
     var proposals = [Approval]()
     do {
@@ -132,7 +133,7 @@ extension Store {
         }
         if !result.isEmpty {
           delegation.resultID = try record(turn.botID, "assistant", result,
-            requestID: delegation.requestID, choice: delegation.choice)
+            requestID: delegation.requestID, choice: delegation.choice, children: turn.childReport)
         } else if proposals.isEmpty && outcome == .completed {
           outcome = .failed
           delegation.problemID = try record(turn.botID, "system", "担当 Bot から結果が返りませんでした。",

@@ -22,6 +22,7 @@ struct DelegationProgress: View {
         let proposals = item.approvals.filter { $0.proposal?.delegationID == delegation.id }
         DelegatedBotRow(entry: delegation, workID: item.id,
           approval: item.approvals.first { $0.delegation?.id == delegation.id || $0.turnKey == delegation.key })
+        ChildProgress(rows: store.turns[delegation.key]?.children ?? delegation.children ?? [])
         ForEach(proposals) { approval in
           if let job = approval.proposal {
             ProgressEntry(symbol: "folder", name: job.project.name, caption: job.prompt,

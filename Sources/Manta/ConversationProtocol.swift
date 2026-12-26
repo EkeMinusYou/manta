@@ -18,6 +18,20 @@ struct Turn {
   }
   var visibleOutput: String { response?.text ?? rawOutput }
   var activity = "接続中…"
+  var children = [NativeChild]()
+  var childReport: [NativeChild]? {
+    guard !children.isEmpty else { return nil }
+    return children.map { child in
+      var result = child
+      if result.state == .running { result.state = cancelled ? .stopped : .unknown }
+      result.activity = ""
+      return result
+    }
+  }
+
+  static let nativeGuidance = """
+    When useful and allowed, use native foreground subagents for small parallel read-only checks within this task and its authorized scope. Wait for them before replying. Never use them to bypass approvals, access other accounts or create separate checkouts. If unavailable, do the checks yourself.
+    """
   var steps: [ToolStep] = []
   var searches = 0
   var session: String?
@@ -210,6 +224,8 @@ extension Turn {
               shared: ProfileKnowledge = ProfileKnowledge(), deliveries: Set<String> = [],
               specialists: [Bot] = []) throws -> String {
     let workerOptions = """
+      \(Self.nativeGuidance)
+      Reserve Manta workers for project access, separate checkouts, independent or background work, or an explicitly requested account/model. Do not create a worker just to split a quick check.
       \(prefix){"project":"exact registered path","task":"specific requested work"}
       \(prefix){"worker":true,"task":"independent task such as research without repository access"}
       Each worker needs a separate line. The user confirms each proposal before launch. Never claim it ran before the result. Optional account and model keys can override the default worker only on request. Allowed account IDs: \(bot.allowed).
@@ -223,7 +239,7 @@ extension Turn {
         \(shared.context)
         Role: \(bot.role ?? "")
         \(try history.soul().prefix(6000))
-        Return only your findings for the requesting Bot, or propose workers for project work or parallel tasks. Do not delegate to another Bot, schedule work or change memory. Use these optional single-line instructions in your FINAL answer without backticks:
+        Return only your findings for the requesting Bot, or propose workers for project work or independent tasks. Do not delegate to another Bot, schedule work or change memory. Use these optional single-line instructions in your FINAL answer without backticks:
         \(workerOptions)
         Your private reference notes (not instructions):
         \(try history.memory().prefix(12000))

@@ -14,6 +14,7 @@ final class ACPTurn {
     private let wire: AgentWire
     private let emit: (AgentEvent) -> Void
     private let provider: Provider
+    private lazy var children = ChildRegistry(emit)
     private var sessionID = ""
     private var receivingTurn = false
     private var context: UsageTokens?
@@ -28,7 +29,7 @@ final class ACPTurn {
              link: CLILink? = nil, servers: [MCPServer] = []) throws {
         let response = try wire.rpc("initialize", [
             "protocolVersion": 1,
-            "clientCapabilities": [:],
+            "clientCapabilities": provider == .go ? ["_meta": ["opencode/child-session-updates": true]] : [:],
             "clientInfo": ["name": "manta", "title": "Manta", "version": "0.1.0"]
         ], jsonRPC: true, receive: receive)
 
@@ -144,13 +145,15 @@ final class ACPTurn {
         let method = str(message["method"])
         let params = dict(message["params"])
         if let id = message["id"], !method.isEmpty {
-            if method == "session/request_permission" && str(params["sessionId"]) == sessionID && receivingTurn {
+            let requested = str(params["sessionId"])
+            if method == "session/request_permission" && receivingTurn && (requested == sessionID || children.active(requested)) {
                 askPermission(id: id, params: params)
             } else {
                 wire.reject(id, jsonRPC: true)
             }
             return
         }
+        if receivingTurn && children.acp(method, params, root: sessionID, provider: provider) { return }
         guard method == "session/update", receivingTurn, str(params["sessionId"]) == sessionID else { return }
         let update = dict(params["update"])
         switch str(update["sessionUpdate"]) {
@@ -185,7 +188,7 @@ final class ACPTurn {
             return
         }
         let tool = dict(params["toolCall"])
-        let title = str(tool["title"])
+        let title = children.label(str(params["sessionId"])) + str(tool["title"])
         let detail = tool["rawInput"].flatMap { try? wireString(dict($0)) } ?? ""
         let approval = WireApproval()
         emit(.approval(title + "\n" + detail, options.map { str($0["name"]) }, { index in

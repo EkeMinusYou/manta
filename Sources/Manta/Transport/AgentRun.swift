@@ -4,6 +4,7 @@ import Darwin
 enum AgentEvent {
     case text(String)
     case tool(String)
+    case child(NativeChild)
     case session(String)
     case usage(UsageReading)
     case approval(String, [String], (Int?) -> Void)
