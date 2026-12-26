@@ -4,6 +4,18 @@ import Testing
 @testable import Manta
 
 struct ConversationInputTests {
+  @Test func controlVPastesOnlyOutsideComposition() {
+    #expect(isChatPasteShortcut("v", modifiers: .control, isComposing: false))
+    #expect(isChatPasteShortcut("V", modifiers: [.control, .capsLock], isComposing: false))
+    #expect(!isChatPasteShortcut("v", modifiers: .control, isComposing: true))
+    #expect(!isChatPasteShortcut("c", modifiers: .control, isComposing: false))
+    let others: [NSEvent.ModifierFlags] = [[], .command, [.control, .shift], [.control, .option],
+                                         [.control, .command], [.control, .function]]
+    for flags in others {
+      #expect(!isChatPasteShortcut("v", modifiers: flags, isComposing: false))
+    }
+  }
+
   @Test func returnShortcuts() {
     #expect(ConversationReturnAction(modifiers: [], isComposing: false, isRepeat: false)
       == .send(interrupt: false))

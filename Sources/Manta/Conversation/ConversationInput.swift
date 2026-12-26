@@ -132,6 +132,11 @@ enum ConversationReturnAction: Equatable {
   }
 }
 
+func isChatPasteShortcut(_ key: String?, modifiers: NSEvent.ModifierFlags, isComposing: Bool) -> Bool {
+  !isComposing && modifiers.intersection([.command, .shift, .control, .option, .function]) == .control
+    && key?.lowercased() == "v"
+}
+
 final class ConversationTextView: NSTextView {
   var send: ((Bool) -> Void)?
   var pasteImages: ((NSPasteboard) -> Bool)?
@@ -139,6 +144,11 @@ final class ConversationTextView: NSTextView {
   private var wantsFocus = false
 
   override func keyDown(with event: NSEvent) {
+    if isChatPasteShortcut(event.charactersIgnoringModifiers, modifiers: event.modifierFlags,
+                           isComposing: hasMarkedText()) {
+      if !event.isARepeat { paste(nil) }
+      return
+    }
     if !handleReturn(event) { super.keyDown(with: event) }
   }
 
