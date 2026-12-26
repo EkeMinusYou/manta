@@ -70,7 +70,7 @@ struct ApprovalPanel: View {
       .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 8))
       .padding(.top, compact ? 2 : 8)
       HStack {
-        Button("詳細") { details = true }.buttonStyle(.manta(.link))
+        Button("詳細") { details = true }.mantaButtonStyle(.manta(.link))
           .mantaPopover(isPresented: $details) {
             ScrollView {
               Text(verbatim: item.detail).font(display.monospace).textSelection(.enabled)
@@ -107,7 +107,7 @@ struct ApprovalPanel: View {
   private var choices: some View {
     ForEach(item.answerOptions) { option in
       Button(option.title) { store.answer(item, option.id) }
-        .buttonStyle(
+        .mantaButtonStyle(
           option.id != nil && option.id == item.primaryAnswer
             ? .manta(.primary, width: 124) : .manta(.plain))
     }

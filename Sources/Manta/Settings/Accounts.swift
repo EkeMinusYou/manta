@@ -40,7 +40,7 @@ struct NewBotView: View {
           Spacer()
           if !store.accounts.isEmpty {
             Button(adding ? "登録済みから選ぶ" : "＋ Mac から追加") { adding.toggle() }
-              .buttonStyle(.manta(.link))
+              .mantaButtonStyle(.manta(.link))
           }
         }.padding(.top, 19).padding(.bottom, 9)
         if addingAccount {
@@ -61,12 +61,12 @@ struct NewBotView: View {
       Hairline()
       HStack(spacing: 8) {
         Button("名前だけで作成") { create() }
-          .buttonStyle(.manta(.link)).disabled(clean.isEmpty)
+          .mantaButtonStyle(.manta(.link)).disabled(clean.isEmpty)
         Spacer(minLength: 0)
         Button("キャンセル", role: .cancel) { dismiss() }
-          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button(store.showsSettings || onCreate != nil ? "作成" : "作成して開く") { create(account: accountID) }
-          .buttonStyle(.manta(.primary, width: 121)).keyboardShortcut(.defaultAction)
+          .mantaButtonStyle(.manta(.primary, width: 121)).keyboardShortcut(.defaultAction)
           .disabled(addingAccount || account == nil || clean.isEmpty)
       }.padding(.horizontal, 28).frame(height: 76)
     }
@@ -95,7 +95,7 @@ struct AccountSettings: View {
         }
         Spacer(minLength: 0)
         Button("Bot の会話設定…") { editMainBot(bot.id) }
-          .buttonStyle(.manta(.secondary)).fixedSize().disabled(store.accounts.isEmpty)
+          .mantaButtonStyle(.manta(.secondary)).fixedSize().disabled(store.accounts.isEmpty)
       }
       Hairline().padding(.vertical, 22)
     }
@@ -110,7 +110,7 @@ struct AccountSettings: View {
           Button("Bot に利用を許可する…") {
             store.settingsBotTab = .basics
             store.settingsPage = .bot
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
       }.padding(.bottom, 6)
       let accounts = store.accounts.sorted { $0 == added && $1 != added }
@@ -176,7 +176,7 @@ struct RegisterAccount: View {
         Button { reload += 1 } label: {
           Label("再読み込み", systemImage: "arrow.clockwise")
         }
-        .buttonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
+        .mantaButtonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
       }.frame(minHeight: 34)
       if !compact {
         Text("普段使っている CLI のログインを利用します。")
@@ -245,7 +245,7 @@ struct RegisterAccount: View {
             let account = link.account()
             store.addAccount(account)
             if store.accounts.contains(account) { added(account) }
-          }.buttonStyle(.manta(.secondary, width: 76)).disabled(scanning)
+          }.mantaButtonStyle(.manta(.secondary, width: 76)).disabled(scanning)
             .accessibilityLabel(link.label + " を追加")
         }.frame(height: link.sharesOpenCode ? 76 : 63)
       }

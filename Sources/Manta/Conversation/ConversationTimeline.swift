@@ -31,9 +31,9 @@ struct ConversationTimeline: View {
         if let index = store.historyIndex {
           Button(index.scope.term.isEmpty ? "目次に戻る" : "検索結果に戻る") {
             store.sheet = .search
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
-        Button("最新へ") { store.restoreRecent() }.buttonStyle(.manta(.link))
+        Button("最新へ") { store.restoreRecent() }.mantaButtonStyle(.manta(.link))
       }.font(display.ui(14, .medium)).lineLimit(1).padding(.horizontal, 20)
         .padding(.vertical, 5).background(display.accent.tint)
     }
@@ -149,7 +149,7 @@ struct ConversationTimeline: View {
           position.scrollTo(edge: .bottom)
         } label: {
           Label("最新へ", systemImage: "arrow.down")
-        }.buttonStyle(.manta(.secondary)).padding(.bottom, 12)
+        }.mantaButtonStyle(.manta(.secondary)).padding(.bottom, 12)
       }
     }
   }
@@ -186,7 +186,7 @@ struct ConversationTimeline: View {
             Text(job.status).foregroundStyle(color).font(display.ui(12, .semibold)).fixedSize()
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.mantaMuted)
           }.frame(minHeight: 47).contentShape(Rectangle())
-        }.buttonStyle(.plain).help(job.project.path + "\n" + job.prompt)
+        }.mantaButtonStyle(.plain).help(job.project.path + "\n" + job.prompt)
         if job.id != jobs.last?.id { Hairline().padding(.leading, 29) }
       }
     }
@@ -213,7 +213,7 @@ struct ConversationTimeline: View {
               .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
               .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .mantaButtonStyle(.borderless)
             .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
             .padding(.bottom, 4)
             .help("返信先を開く").accessibilityLabel("返信先を開く、\(String(quote.prefix(120)))")
@@ -254,7 +254,7 @@ struct ConversationTimeline: View {
             Image(systemName: "arrow.up.right")
           }
         }
-        .buttonStyle(.manta(.link))
+        .mantaButtonStyle(.manta(.link))
         .padding(.leading, 40)
       }
     }
@@ -286,7 +286,7 @@ struct ConversationTimeline: View {
       Image(systemName: "arrowshape.turn.up.left")
         .font(.system(size: 13)).foregroundStyle(Color.mantaMuted)
     }
-    .buttonStyle(MessageActionStyle())
+    .mantaButtonStyle(MessageActionStyle())
     .help("この発言に返信").accessibilityLabel("この発言に返信")
     CopyButton(value: message.text)
     if message.role == "assistant", message.suggestion == nil, let request = message.requestID {
@@ -299,7 +299,7 @@ struct ConversationTimeline: View {
       } label: {
         Image(systemName: saved ? "bookmark.fill" : "bookmark")
           .font(.system(size: 13)).foregroundStyle(saved ? display.accent.ink : Color.mantaMuted)
-      }.buttonStyle(MessageActionStyle())
+      }.mantaButtonStyle(MessageActionStyle())
         .help(saved ? "依頼と結果で開く" : "依頼と結果に残す")
         .accessibilityLabel(saved ? "依頼と結果で開く" : "依頼と結果に残す")
     }
@@ -310,7 +310,7 @@ struct ConversationTimeline: View {
       Button { store.openSchedule(from: message, in: bot.id) } label: {
         Image(systemName: saved ? "calendar.badge.checkmark" : "calendar.badge.plus")
           .font(.system(size: 13)).foregroundStyle(saved ? display.accent.ink : Color.mantaMuted)
-      }.buttonStyle(MessageActionStyle()).help(label).accessibilityLabel(label)
+      }.mantaButtonStyle(MessageActionStyle()).help(label).accessibilityLabel(label)
     }
   }
 
@@ -412,7 +412,7 @@ struct UserMessageBubble: View {
             expanded ? "折りたたむ" : "全文を表示",
             systemImage: expanded ? "chevron.up" : "chevron.down")
         }
-        .buttonStyle(.manta(.link))
+        .mantaButtonStyle(.manta(.link))
       }
     }
     .padding(.horizontal, 18).padding(.vertical, 17)

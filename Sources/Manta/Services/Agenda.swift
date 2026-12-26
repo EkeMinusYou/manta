@@ -20,14 +20,14 @@ struct Agenda: View {
           Spacer(minLength: 0)
           if !hub.connections(for: [.calendar]).isEmpty {
             Button { store.agendaDay -= 1 } label: { Image(systemName: "chevron.left") }
-              .buttonStyle(PanelButton()).disabled(store.agendaDay == 0).accessibilityLabel("前の日")
+              .mantaButtonStyle(PanelButton()).disabled(store.agendaDay == 0).accessibilityLabel("前の日")
             Button { store.agendaDay += 1 } label: { Image(systemName: "chevron.right") }
-              .buttonStyle(PanelButton()).disabled(store.agendaDay == 6).accessibilityLabel("次の日")
+              .mantaButtonStyle(PanelButton()).disabled(store.agendaDay == 6).accessibilityLabel("次の日")
           }
         }
         if hub.connections(for: [.calendar]).isEmpty {
           DeskNote("Google Calendar を連携すると、チャットの横で予定を確認できます。")
-          Button("サービス連携を開く") { store.navigate(.services) }.buttonStyle(.manta(.secondary))
+          Button("サービス連携を開く") { store.navigate(.services) }.mantaButtonStyle(.manta(.secondary))
           localReservations
         } else {
           ServiceWarnings(kinds: [.calendar])
@@ -50,7 +50,7 @@ struct Agenda: View {
           Label(TimeZone.current.identifier, systemImage: "globe")
             .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
           if store.agendaDay != 0 {
-            Button("今日に戻る") { store.agendaDay = 0 }.buttonStyle(.manta(.link))
+            Button("今日に戻る") { store.agendaDay = 0 }.mantaButtonStyle(.manta(.link))
           }
         }
       }
@@ -100,7 +100,7 @@ struct Agenda: View {
         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.mantaMuted)
       }
       .padding(.vertical, 18).padding(.horizontal, 5).fixedSize(horizontal: false, vertical: true)
-    }.buttonStyle(DeskRowStyle())
+    }.mantaButtonStyle(DeskRowStyle())
   }
 }
 
@@ -114,10 +114,10 @@ private struct UpcomingReservations: View {
     DeskTitle("次の予約", size: 17)
     if entries.isEmpty {
       DeskNote("予約された仕事はありません。")
-      Button("仕事を予約") { store.editSchedule() }.buttonStyle(.manta(.link))
+      Button("仕事を予約") { store.editSchedule() }.mantaButtonStyle(.manta(.link))
     } else {
       ForEach(entries.prefix(3)) { entry in ScheduleRow(entry: entry, compact: true) }
-      Button("スケジュールを開く") { store.navigate(.schedules) }.buttonStyle(.manta(.link))
+      Button("スケジュールを開く") { store.navigate(.schedules) }.mantaButtonStyle(.manta(.link))
     }
   }
 }

@@ -61,7 +61,7 @@ struct BotSettings: View {
           store.settingsPage = .accounts
         } label: {
           Label("アカウントを追加", systemImage: "plus")
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }.padding(.bottom, 20)
       if store.accounts.isEmpty {
         Text("アカウントを登録して、この Bot に利用を許可してください。")
@@ -135,7 +135,7 @@ struct BotSettings: View {
           importing = true
         } label: {
           Label("フォルダを追加…", systemImage: "plus")
-        }.buttonStyle(.manta(.secondary, width: 165))
+        }.mantaButtonStyle(.manta(.secondary, width: 165))
       }
       Text("この Bot のワーカーが作業するフォルダを選びます。複数選択できます。")
         .foregroundStyle(Color.mantaMuted).padding(.top, 16).padding(.bottom, 24)

@@ -61,7 +61,7 @@ struct CleanupPane: View {
         } else {
           Button { Task { await refresh() } } label: {
             Label("もう一度確認", systemImage: "arrow.clockwise")
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
       }
       Text("変更がなく、独自のコミットもない worktree だけを削除します。会話と作業履歴は残ります。")
@@ -81,7 +81,7 @@ struct CleanupPane: View {
           Button(candidates.isEmpty ? "今すぐ整理…" : "\(candidates.count) 件を整理…") {
             confirmation = .clean(candidates)
           }
-          .buttonStyle(.manta(.primary, width: 142))
+          .mantaButtonStyle(.manta(.primary, width: 142))
           .disabled(candidates.isEmpty || scanning || checkedDays != policy.retentionDays)
         }.padding(.top, 24)
       } else if !scanning {
@@ -165,7 +165,7 @@ struct CleanupPane: View {
           Image(systemName: expanded ? "chevron.up" : "chevron.down")
             .font(.caption).foregroundStyle(Color.mantaMuted)
         }.padding(.vertical, 12).frame(minHeight: 71).contentShape(Rectangle())
-      }.buttonStyle(.plain)
+      }.mantaButtonStyle(.plain)
       if expanded {
         VStack(alignment: .leading, spacing: 6) {
           if let date = job.finishedAt {

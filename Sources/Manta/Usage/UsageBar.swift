@@ -29,7 +29,7 @@ struct UsageBar: View {
             Image(systemName: "chevron.up").font(display.ui(10))
           }.fixedSize()
         }
-        .buttonStyle(PanelButton())
+        .mantaButtonStyle(PanelButton())
         .help("使用量の内訳を開く")
         .mantaPopover(item: $selected, arrowEdge: .bottom) { account in
           UsageDetails(usage: usage, accountID: account.id)
@@ -48,7 +48,7 @@ struct UsageBar: View {
               }
               if rows.count > 1 {
                 Button("ほか \(rows.count - 1) 件") { selected = rows[1].account }
-                  .buttonStyle(.manta(.link)).fixedSize()
+                  .mantaButtonStyle(.manta(.link)).fixedSize()
               }
             }
           }
@@ -79,7 +79,7 @@ struct UsageBar: View {
               Image(systemName: "arrow.clockwise")
             }
           }
-          .buttonStyle(PanelButton()).disabled(loading)
+          .mantaButtonStyle(PanelButton()).disabled(loading)
           .accessibilityLabel("使用量を更新").help("使用量を更新")
         }
       }
@@ -125,7 +125,7 @@ struct UsageBar: View {
           Image(systemName: "ellipsis")
         }
       }.font(display.ui(12))
-    }.buttonStyle(PanelButton()).help(summary.account.label + " のすべての使用枠を表示")
+    }.mantaButtonStyle(PanelButton()).help(summary.account.label + " のすべての使用枠を表示")
   }
 
   private func summaries(_ rows: [UsageSummary], format: Format) -> some View {
@@ -176,7 +176,7 @@ struct UsageBar: View {
           .font(display.ui(12)).foregroundStyle(Color.mantaInk)
           .fixedSize().contentShape(Rectangle())
         }
-        .buttonStyle(PanelButton()).help(summary.account.label + " の内訳を開く")
+        .mantaButtonStyle(PanelButton()).help(summary.account.label + " の内訳を開く")
       }
     }.fixedSize()
   }

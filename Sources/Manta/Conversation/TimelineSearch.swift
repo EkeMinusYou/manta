@@ -31,7 +31,7 @@ struct TimelineSearch: View {
         } label: {
           Image(systemName: "xmark")
         }
-        .buttonStyle(PanelButton()).help("閉じる").accessibilityLabel("閉じる")
+        .mantaButtonStyle(PanelButton()).help("閉じる").accessibilityLabel("閉じる")
         .keyboardShortcut(.cancelAction)
       }.frame(height: 42).padding(.top, 14).padding(.bottom, 13)
       HStack(spacing: 9) {
@@ -49,7 +49,7 @@ struct TimelineSearch: View {
           } label: {
             Image(systemName: "xmark.circle.fill").foregroundStyle(Color.mantaMuted)
               .frame(width: 24, height: 30).contentShape(Rectangle())
-          }.buttonStyle(.plain).help("検索語を消す").accessibilityLabel("検索語を消す")
+          }.mantaButtonStyle(.plain).help("検索語を消す").accessibilityLabel("検索語を消す")
         }
       }.frame(height: 38).fieldBorder(focused: focused)
       if let failure {
@@ -58,7 +58,7 @@ struct TimelineSearch: View {
             .foregroundStyle(Color.mantaWarning)
           Text(failure).foregroundStyle(Color.mantaMuted)
             .multilineTextAlignment(.center).textSelection(.enabled)
-          Button("もう一度読み込む") { load() }.buttonStyle(.manta(.secondary))
+          Button("もう一度読み込む") { load() }.mantaButtonStyle(.manta(.secondary))
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if let listing, listing.scope == scope {
         if term.isEmpty {
@@ -149,7 +149,7 @@ struct TimelineSearch: View {
                 case .match(let message): matchRow(message)
                 }
               }
-              .buttonStyle(HistoryEntryStyle(selected: entry.id == index.selectedID))
+              .mantaButtonStyle(HistoryEntryStyle(selected: entry.id == index.selectedID))
               if case .match = entry { Hairline() }
             }
             .id(entry.id)

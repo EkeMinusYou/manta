@@ -175,7 +175,7 @@ struct CopyButton: View {
       Image(systemName: copied ? "checkmark" : "doc.on.doc")
         .font(.system(size: 12)).frame(width: 22, height: 22).contentShape(Rectangle())
     }
-    .buttonStyle(MessageActionStyle())
+    .mantaButtonStyle(MessageActionStyle())
     .foregroundStyle(copied ? display.accent.ink : Color.mantaMuted)
     .accessibilityLabel(copied ? "コピーしました" : "コピー")
     .help(copied ? "コピーしました" : "コピー")

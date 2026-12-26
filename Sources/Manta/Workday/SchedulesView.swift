@@ -30,12 +30,12 @@ struct SchedulesView: View {
         Button("実行履歴") {
           store.navigate(.requests)
           store.scheduledOnly = true
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }
       if let error = scheduler.error { DeskNote(error, warning: true) }
       if entries.isEmpty && scheduler.error == nil {
         DeskNote("一度だけの作業も、毎週決まった時間の仕事も予約できます。担当や実行日時は後から変更できます。")
-        Button("予約を追加") { store.editSchedule() }.buttonStyle(.manta(.secondary))
+        Button("予約を追加") { store.editSchedule() }.mantaButtonStyle(.manta(.secondary))
       }
       section("次の実行", entries.filter { $0.enabled && $0.nextRunAt != nil })
       section("停止中", entries.filter { !$0.enabled && $0.nextRunAt != nil })
@@ -109,7 +109,7 @@ struct ScheduleRow: View {
         Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Color.mantaMuted)
       }
       .padding(.horizontal, compact ? 5 : 10).padding(.vertical, compact ? 12 : 22)
-    }.buttonStyle(DeskRowStyle())
+    }.mantaButtonStyle(DeskRowStyle())
       .overlay(alignment: .bottom) { Hairline().padding(.leading, compact ? 0 : 65) }
   }
 }
@@ -152,10 +152,10 @@ struct ScheduleDetails: View {
         DeskTitle("依頼内容", size: 17)
         MessageBody(text: entry.prompt)
         HStack {
-          Button("予約を編集") { store.editSchedule(entry) }.buttonStyle(.manta(.secondary))
+          Button("予約を編集") { store.editSchedule(entry) }.mantaButtonStyle(.manta(.secondary))
           if entry.nextRunAt != nil {
             Button(entry.enabled ? "一時停止" : "再開") { store.toggleSchedule(entry) }
-              .buttonStyle(.manta(.link))
+              .mantaButtonStyle(.manta(.link))
               .disabled(!entry.enabled && store.scheduleProblem(entry) != nil)
           }
         }
@@ -198,7 +198,7 @@ struct ScheduleOwner: View {
             Spacer()
             Image(systemName: "chevron.right").font(.caption)
           }.padding(.vertical, 9)
-        }.buttonStyle(DeskRowStyle())
+        }.mantaButtonStyle(DeskRowStyle())
         Hairline()
         DeskLabel("アカウント")
         let choice = entry.choice(for: bot)
@@ -212,12 +212,12 @@ struct ScheduleOwner: View {
         } else { DeskNote("未設定", warning: true) }
       } else {
         DeskNote("担当なし。実行するには Bot を選んでください。", warning: true)
-        Button("担当を選ぶ") { store.editSchedule(entry) }.buttonStyle(.manta(.secondary))
+        Button("担当を選ぶ") { store.editSchedule(entry) }.mantaButtonStyle(.manta(.secondary))
       }
       if let source = entry.source {
         Button("元の会話を読む") {
           store.showMessage(in: source.conversation, id: source.message)
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }
       DeskLabel("作業先")
       Text(entry.project?.path ?? "Bot の会話").textSelection(.enabled).lineSpacing(4)

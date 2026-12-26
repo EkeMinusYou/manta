@@ -18,10 +18,10 @@ struct GitHubSignInView: View {
         }.frame(maxHeight: 355).fixedSize(horizontal: false, vertical: true)
         HStack(spacing: 12) {
           Spacer()
-          Button("戻る") { signIn.cancel() }.buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          Button("戻る") { signIn.cancel() }.mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
           Button("ログインに進む") {
             signIn.start(hub.gitHub, clientID: signIn.clientID)
-          }.buttonStyle(.manta(.primary)).keyboardShortcut(.defaultAction)
+          }.mantaButtonStyle(.manta(.primary)).keyboardShortcut(.defaultAction)
             .disabled(signIn.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       case .code(let code):
@@ -32,7 +32,7 @@ struct GitHubSignInView: View {
           ProgressView().controlSize(.small)
           DeskNote("認証コードを取得しています…")
           Spacer()
-          Button("中止") { signIn.cancel() }.buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          Button("中止") { signIn.cancel() }.mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         }
       case .idle: EmptyView()
       }
@@ -46,7 +46,7 @@ struct GitHubSignInView: View {
         Spacer()
         Link(destination: signIn.registrationURL) {
           Label("登録画面を開く", systemImage: "arrow.up.right.square")
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }
       DeskNote("「Enable Device Flow」をオンにして作成します。PR は読み取り専用、Webhook はオフに設定済みです。")
       DeskNote("別の組織でも使う場合は「Any account」（公開）を選びます。")
@@ -57,7 +57,7 @@ struct GitHubSignInView: View {
       HStack {
         heading("3", "Client ID を入力")
         Spacer()
-        Link("登録済みのアプリを見る", destination: GitHubOAuth.settingsURL).buttonStyle(.manta(.link))
+        Link("登録済みのアプリを見る", destination: GitHubOAuth.settingsURL).mantaButtonStyle(.manta(.link))
       }
       TextField("GitHub App の General にある Client ID", text: $signIn.clientID)
         .modifier(MantaField()).accessibilityLabel("GitHub App の Client ID")
@@ -100,7 +100,7 @@ private struct GitHubDeviceCode: View {
         DeskLabel(code.expires.workTime + " まで").fixedSize()
       }
       Spacer()
-      Button("中止", action: cancel).buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction).fixedSize()
+      Button("中止", action: cancel).mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction).fixedSize()
       Button {
         let board = NSPasteboard.general
         board.clearContents()
@@ -112,7 +112,7 @@ private struct GitHubDeviceCode: View {
           : (copied ? nil : "コピーできませんでした。表示されたコードを直接入力してください。")
       } label: {
         Label("コピーして GitHub を開く", systemImage: "arrow.up.right.square")
-      }.buttonStyle(.manta(.primary)).keyboardShortcut(.defaultAction).fixedSize()
+      }.mantaButtonStyle(.manta(.primary)).keyboardShortcut(.defaultAction).fixedSize()
     }
     .onDisappear(perform: clearCode)
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in

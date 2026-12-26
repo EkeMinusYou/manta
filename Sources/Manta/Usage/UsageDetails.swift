@@ -23,7 +23,7 @@ struct UsageDetails: View {
           } label: {
             Image(systemName: "xmark")
           }
-          .buttonStyle(PanelButton()).help("閉じる").accessibilityLabel("閉じる")
+          .mantaButtonStyle(PanelButton()).help("閉じる").accessibilityLabel("閉じる")
         }
         .padding(.leading, 22).padding(.trailing, 12).padding(.top, 12)
         HStack(spacing: 12) {
@@ -56,7 +56,7 @@ struct UsageDetails: View {
                     try store.replaceLegacyGo(account, for: bot.id, with: console)
                     dismiss()
                   } catch { linkError = error.localizedDescription }
-                }.buttonStyle(.manta(.primary))
+                }.mantaButtonStyle(.manta(.primary))
                 if let linkError { Text(linkError).foregroundStyle(Color.mantaWarning) }
               }.font(display.ui(13))
             } else {
@@ -90,7 +90,7 @@ struct UsageDetails: View {
               }
             }.disabled(summary.quota.loading)
           }
-        }.buttonStyle(.manta(.link)).padding(.horizontal, 16).frame(height: 56)
+        }.mantaButtonStyle(.manta(.link)).padding(.horizontal, 16).frame(height: 56)
       }
       .task(id: account.id) {
         console = nil

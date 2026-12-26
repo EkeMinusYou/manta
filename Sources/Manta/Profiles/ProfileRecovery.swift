@@ -27,7 +27,7 @@ struct ProfileRecovery: View {
       .font(display.ui(14, .medium)).foregroundStyle(Color.mantaMuted)
       .fixedSize(horizontal: false, vertical: true).padding(.top, 18)
       Button("読み込み直す", action: reload)
-        .buttonStyle(.manta(.primary, width: 129)).keyboardShortcut(.defaultAction)
+        .mantaButtonStyle(.manta(.primary, width: 129)).keyboardShortcut(.defaultAction)
         .padding(.top, 22)
       if !available.isEmpty {
         Hairline().padding(.top, 23).padding(.bottom, 14)
@@ -42,7 +42,7 @@ struct ProfileRecovery: View {
               Spacer()
               Image(systemName: "chevron.right").foregroundStyle(Color.mantaMuted).accessibilityHidden(true)
             }.padding(.horizontal, 4).frame(minHeight: 38)
-          }.buttonStyle(DeskRowStyle())
+          }.mantaButtonStyle(DeskRowStyle())
         }
       }
     }

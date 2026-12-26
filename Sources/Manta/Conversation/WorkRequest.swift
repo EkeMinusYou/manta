@@ -51,7 +51,7 @@ struct WorkRequest: View {
           store.openSettings(tab: account == nil ? .basics : .projects)
           if !owner.isEmpty { store.settingsBotID = owner }
         }
-        .buttonStyle(.manta(.link))
+        .mantaButtonStyle(.manta(.link))
       }.padding(.top, 22)
       if ready {
         ScrollView {
@@ -98,7 +98,7 @@ struct WorkRequest: View {
           .padding(.vertical, 10).frame(minHeight: 68, alignment: .topLeading)
           .fieldBorder(focused: focused).padding(.top, 10)
       } else if store.bots.isEmpty {
-        Button("Bot を作成") { creatingBot = true }.buttonStyle(.manta(.secondary)).padding(.vertical, 20)
+        Button("Bot を作成") { creatingBot = true }.mantaButtonStyle(.manta(.secondary)).padding(.vertical, 20)
       } else {
         Text(owner.isEmpty ? "担当を選ぶと作業先を確認できます。" : "Bot の設定で利用するアカウントを選んでください。")
           .foregroundStyle(Color.mantaMuted).padding(.vertical, 24)
@@ -109,7 +109,7 @@ struct WorkRequest: View {
           store.workDrafts[store.selected] = nil
           dismiss()
         }
-          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         if ready {
           Button(selected.count > 1 ? "\(selected.count) 件に依頼" : "依頼する") {
             if store.requestWork(request, projectIDs: selected, for: owner) {
@@ -117,7 +117,7 @@ struct WorkRequest: View {
               dismiss()
             }
           }
-          .buttonStyle(.manta(.primary, width: 132))
+          .mantaButtonStyle(.manta(.primary, width: 132))
           .keyboardShortcut(.return, modifiers: .command)
           .disabled(selected.isEmpty || request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }

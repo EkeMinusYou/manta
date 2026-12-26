@@ -20,7 +20,7 @@ struct ConnectionsView: View {
               editing = .draft(for: kind)
             } label: {
               Label("接続を追加", systemImage: "plus")
-            }.buttonStyle(.manta(.link))
+            }.mantaButtonStyle(.manta(.link))
           }
           let connections = hub.connections(for: [kind])
           if connections.isEmpty { DeskNote(kind.explanation) }
@@ -59,8 +59,8 @@ struct ConnectionsView: View {
             .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
         }
         Spacer(minLength: 0)
-        Button("編集") { editing = connection }.buttonStyle(.manta(.link))
-        Button("解除…") { removal = connection }.buttonStyle(.manta(.plain))
+        Button("編集") { editing = connection }.mantaButtonStyle(.manta(.link))
+        Button("解除…") { removal = connection }.mantaButtonStyle(.manta(.plain))
       }
       let account = state?.account == connection.name ? "" : state?.account ?? ""
       let info = [connection.gitHubAccount.map { "@\($0.login) · OAuth" } ?? account,
@@ -70,9 +70,9 @@ struct ConnectionsView: View {
         DeskNote(warning, warning: true)
         if let id = connection.gitHubAccount?.clientID {
           if let install = hub.gitHubApp?.installationURL(for: id) {
-            Link("GitHub でインストール先を選ぶ", destination: install).buttonStyle(.manta(.link))
+            Link("GitHub でインストール先を選ぶ", destination: install).mantaButtonStyle(.manta(.link))
           } else if id != hub.gitHubApp?.clientID {
-            Link("GitHub App の設定を開く", destination: GitHubOAuth.settingsURL).buttonStyle(.manta(.link))
+            Link("GitHub App の設定を開く", destination: GitHubOAuth.settingsURL).mantaButtonStyle(.manta(.link))
           }
         }
       } else if state == nil {
@@ -209,11 +209,11 @@ struct ConnectionEditor: View {
         Button(clientID == hub.gitHubApp?.clientID ? "別の App を使う" : "GitHub App の設定") {
           problem = nil
           signIn.setup(clientID)
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }
       Spacer()
       Button("キャンセル", role: .cancel) { dismiss() }
-        .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+        .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
       if oauth && account == nil {
         Button(clientID == nil ? "GitHub App を設定" : "GitHub でログイン") {
           do {
@@ -222,9 +222,9 @@ struct ConnectionEditor: View {
             if let clientID { signIn.start(hub.gitHub, clientID: clientID) }
             else { signIn.setup(nil) }
           } catch { problem = error.localizedDescription }
-        }.buttonStyle(.manta(.primary))
+        }.mantaButtonStyle(.manta(.primary))
       } else {
-        Button("保存して確認", action: save).buttonStyle(.manta(.primary)).keyboardShortcut("s")
+        Button("保存して確認", action: save).mantaButtonStyle(.manta(.primary)).keyboardShortcut("s")
       }
     }
   }
@@ -255,7 +255,7 @@ struct ConnectionEditor: View {
           Button("ログインし直す") {
             problem = nil
             signIn.start(hub.gitHub, clientID: account.clientID)
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
       }
       if let old = value.gitHubAccount, old.id != account.id {
@@ -272,7 +272,7 @@ struct ConnectionEditor: View {
       DeskNote("初回は、レビューを確認する個人や組織に GitHub App をインストールします。")
       Link(destination: install) {
         Label("GitHub でインストール先を選ぶ", systemImage: "arrow.up.right.square")
-      }.buttonStyle(.manta(.link))
+      }.mantaButtonStyle(.manta(.link))
     } else {
       DeskNote("ブラウザで GitHub にログインし、接続するアカウントを確認します。")
     }
@@ -312,9 +312,9 @@ struct ServiceWarnings: View {
             VStack(alignment: .leading, spacing: 7) {
               if let retry, clock.date < retry { DeskNote(retry.workTime + " 以降に再確認できます。") }
               HStack {
-                Button("再確認") { hub.refresh(connection.id) }.buttonStyle(.manta(.link))
+                Button("再確認") { hub.refresh(connection.id) }.mantaButtonStyle(.manta(.link))
                   .disabled(hub.loading.contains(connection.id) || clock.date < (retry ?? .distantPast))
-                Button("接続設定") { store.navigate(.services) }.buttonStyle(.manta(.link))
+                Button("接続設定") { store.navigate(.services) }.mantaButtonStyle(.manta(.link))
               }
             }
           }
@@ -338,7 +338,7 @@ struct ServiceFooter: View {
       Hairline()
       HStack(spacing: 12) {
         Button { hub.refresh() } label: { Image(systemName: "arrow.clockwise") }
-          .buttonStyle(.plain).disabled(!hub.loading.isEmpty).help("連携先を再確認")
+          .mantaButtonStyle(.plain).disabled(!hub.loading.isEmpty).help("連携先を再確認")
           .accessibilityLabel("連携先を再確認")
         if !hub.loading.isEmpty {
           Text("連携先を確認中…")
@@ -351,7 +351,7 @@ struct ServiceFooter: View {
         Button { store.navigate(.services) } label: {
           Label("読み取り専用", systemImage: "eye")
           Image(systemName: "chevron.right")
-        }.buttonStyle(.plain)
+        }.mantaButtonStyle(.plain)
       }.font(display.ui(12, .medium)).foregroundStyle(Color.mantaMuted)
         .padding(.horizontal, 20).frame(height: 35).background(Color.mantaInspector)
     }

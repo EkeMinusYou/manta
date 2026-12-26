@@ -68,7 +68,7 @@ struct ConversationComposer: View {
           } label: {
             Image(systemName: "xmark")
           }
-          .buttonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
+          .mantaButtonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
         }.fixedSize(horizontal: false, vertical: true)
       }
       ChatAttachments()
@@ -116,14 +116,14 @@ struct ConversationComposer: View {
           Button { store.stop() } label: {
             Label("応答を中断", systemImage: "stop.fill")
           }
-          .buttonStyle(.borderless).foregroundStyle(Color.mantaWarning).frame(height: 36)
+          .mantaButtonStyle(.borderless).foregroundStyle(Color.mantaWarning).frame(height: 36)
         }
         Button { send(false) } label: {
           Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
             .foregroundStyle(.white).frame(width: 36, height: 36)
             .background(display.accent.solid.opacity(empty ? 0.70 : 1), in: Circle())
         }
-        .buttonStyle(.plain)
+        .mantaButtonStyle(.plain)
         .disabled(empty)
         .accessibilityLabel(isMainChat && account == nil ? "アカウントを設定" : store.busy ? "送信待ちに追加" : "送信")
         .help(isMainChat && account == nil ? "送信するにはアカウントを設定してください"
@@ -174,7 +174,7 @@ private struct SkillSuggestions: View {
                 }.lineLimit(1).padding(.horizontal, 10).frame(height: 34).contentShape(Rectangle())
                   .background(display.accent.ink.opacity(skill == options[current] ? 0.12 : 0),
                               in: RoundedRectangle(cornerRadius: 8))
-              }.buttonStyle(.plain).id(skill.id).help(skill.summary)
+              }.mantaButtonStyle(.plain).id(skill.id).help(skill.summary)
             }
           }
         }

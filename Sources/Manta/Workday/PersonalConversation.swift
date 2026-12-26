@@ -24,12 +24,12 @@ struct PersonalConversation: View {
       }
       if store.needsMainAccount {
         Button("会話用のアカウントを設定") { store.openConversationSettings() }
-          .buttonStyle(.manta(.primary)).padding(.vertical, 18)
+          .mantaButtonStyle(.manta(.primary)).padding(.vertical, 18)
       } else {
         ConversationComposer(bot: bot)
       }
     } else {
-      Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.primary))
+      Button("Bot を作成") { store.sheet = .newBot }.mantaButtonStyle(.manta(.primary))
         .frame(maxHeight: .infinity)
     }
   }
@@ -50,7 +50,7 @@ private struct MainChatSetup: View {
         Text("普段使っている CLI のアカウントを追加しましょう。")
           .font(display.ui(14)).foregroundStyle(Color.mantaMuted)
         Button("アカウントを設定") { store.openConversationSettings() }
-          .buttonStyle(.manta(.primary))
+          .mantaButtonStyle(.manta(.primary))
       } else {
         Text("メイン担当に利用を許可するアカウントを選んでください。")
           .font(display.ui(14)).foregroundStyle(Color.mantaMuted)
@@ -60,8 +60,8 @@ private struct MainChatSetup: View {
         let account = store.accounts.first { $0.id == selected }
         Button("このアカウントで始める") {
           if let account, store.setChatChoice(account.chatDefault) { store.navigate(.chat) }
-        }.buttonStyle(.manta(.primary)).disabled(account == nil)
-        Button("アカウント設定を開く") { store.openSettings(.accounts) }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.primary)).disabled(account == nil)
+        Button("アカウント設定を開く") { store.openSettings(.accounts) }.mantaButtonStyle(.manta(.link))
       }
     }
     .multilineTextAlignment(.center)
@@ -91,7 +91,7 @@ struct Dashboard: View {
       HStack {
         DeskTitle("進行中の仕事")
         Spacer()
-        Button("依頼と結果を開く") { store.navigate(.requests) }.buttonStyle(.manta(.link))
+        Button("依頼と結果を開く") { store.navigate(.requests) }.mantaButtonStyle(.manta(.link))
       }
       if active.isEmpty {
         idle
@@ -100,7 +100,7 @@ struct Dashboard: View {
           ForEach(active.prefix(5)) { item in WorkRow(item: item) }
         }
         if active.count > 5 {
-          Button("ほか \(active.count - 5) 件を確認") { store.navigate(.requests) }.buttonStyle(.manta(.link))
+          Button("ほか \(active.count - 5) 件を確認") { store.navigate(.requests) }.mantaButtonStyle(.manta(.link))
         }
       }
       if !recent.isEmpty {
@@ -144,19 +144,19 @@ struct Dashboard: View {
         }.lineLimit(1).font(display.ui(13, .semibold)).foregroundStyle(display.accent.ink)
           .padding(.horizontal, 12).frame(minHeight: 36)
           .background(display.accent.tint, in: RoundedRectangle(cornerRadius: 8))
-      }.buttonStyle(DeskRowStyle())
+      }.mantaButtonStyle(DeskRowStyle())
     }
   }
 
   @ViewBuilder private var idle: some View {
     if store.bots.isEmpty {
       DeskNote("Bot を作成すると、チャットや作業の依頼を始められます。")
-      Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.secondary))
+      Button("Bot を作成") { store.sheet = .newBot }.mantaButtonStyle(.manta(.secondary))
     } else {
       DeskNote("今は実行中の仕事がありません。")
       HStack {
-        Button("新しい依頼") { store.sheet = .work }.buttonStyle(.manta(.secondary))
-        Button("仕事を予約") { store.editSchedule() }.buttonStyle(.manta(.link))
+        Button("新しい依頼") { store.sheet = .work }.mantaButtonStyle(.manta(.secondary))
+        Button("仕事を予約") { store.editSchedule() }.mantaButtonStyle(.manta(.link))
       }
     }
   }
@@ -183,7 +183,7 @@ struct HandoffPanel: View {
         Spacer()
         if store.approvals.count > 1 {
           Button("承認待ち \(store.approvals.count) 件") { store.navigate(.approvals) }
-            .buttonStyle(.manta(.link))
+            .mantaButtonStyle(.manta(.link))
         }
       }
       let available = handoff.choices.filter { store.assignments.contains($0) }
@@ -211,10 +211,10 @@ struct HandoffPanel: View {
         }
         Spacer(minLength: 0)
         Button("下書きに戻す") { store.returnHandoff(approval.id, text: text) }
-          .buttonStyle(.manta(.plain))
+          .mantaButtonStyle(.manta(.plain))
         Button("ワーカーを開始") {
           if let selected { _ = store.confirmHandoff(approval.id, assignment: selected, task: text) }
-        }.buttonStyle(.manta(.primary))
+        }.mantaButtonStyle(.manta(.primary))
           .disabled(selected == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           .help("依頼文と共有ノートを渡し、結果をここに返します。")
       }

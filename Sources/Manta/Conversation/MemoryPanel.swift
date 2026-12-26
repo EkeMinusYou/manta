@@ -29,7 +29,7 @@ struct MemoryPanel: View {
             } label: {
               Image(systemName: "pencil")
             }
-            .buttonStyle(PanelButton()).accessibilityLabel("人格を編集").help("人格を編集")
+            .mantaButtonStyle(PanelButton()).accessibilityLabel("人格を編集").help("人格を編集")
             .padding(.trailing, -6)
           }.padding(.bottom, 5)
             .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
@@ -43,13 +43,13 @@ struct MemoryPanel: View {
           HStack {
             Text("長期記憶  MEMORY.md").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
             Spacer()
-            Button("全文を編集") { edit(.memory) }.buttonStyle(.manta(.link))
+            Button("全文を編集") { edit(.memory) }.mantaButtonStyle(.manta(.link))
               .accessibilityLabel("長期記憶の全文を編集")
           }.padding(.bottom, 18)
           if store.memorySections.isEmpty {
             Text("会話を通して覚えた好みや決定がここに残ります。")
               .lineSpacing(5).foregroundStyle(Color.mantaMuted)
-            Button("記憶を追加…") { edit(.append) }.buttonStyle(.manta(.secondary)).padding(.top, 16)
+            Button("記憶を追加…") { edit(.append) }.mantaButtonStyle(.manta(.secondary)).padding(.top, 16)
           }
           ForEach(store.memorySections) { section in
             row(section)
@@ -97,7 +97,7 @@ struct MemoryPanel: View {
               Text(source.date, format: .dateTime.month().day()) + Text("の会話")
               Image(systemName: "arrow.up.right")
             }.font(display.ui(12, .medium))
-          }.buttonStyle(.manta(.link)).padding(.leading, -5)
+          }.mantaButtonStyle(.manta(.link)).padding(.leading, -5)
         }
         Spacer()
         DropdownButton(label: "記憶の操作", value: "", style: .more) { _ in
@@ -152,13 +152,13 @@ struct MemoryPanel: View {
           Image(systemName: "slider.horizontal.3").foregroundStyle(Color.mantaMuted)
             .frame(width: 30, height: 24)
         }.contentShape(Rectangle())
-      }.buttonStyle(.plain).help("整理の頻度を設定").accessibilityHint("整理の頻度を設定")
+      }.mantaButtonStyle(.plain).help("整理の頻度を設定").accessibilityHint("整理の頻度を設定")
         .mantaPopover(isPresented: $showUpkeep) { UpkeepOptions(bot: bot) }
       if store.upkeepResult.isEmpty {
-        Button("今すぐ整理") { store.tidy() }.buttonStyle(.manta(.link)).padding(.leading, 22)
+        Button("今すぐ整理") { store.tidy() }.mantaButtonStyle(.manta(.link)).padding(.leading, 22)
       } else {
         Button("前回の整理結果を見る") { showResult = true }
-          .buttonStyle(.manta(.link)).padding(.leading, 22)
+          .mantaButtonStyle(.manta(.link)).padding(.leading, 22)
           .mantaPopover(isPresented: $showResult) {
             Text(store.upkeepResult).font(display.ui(14)).lineSpacing(5)
               .textSelection(.enabled).padding(20).frame(width: 305)
@@ -205,7 +205,7 @@ struct UpkeepOptions: View {
         Text(store.upkeepResult).font(display.ui(13)).lineSpacing(4).textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
       }
-      Button("今すぐ整理") { store.tidy() }.buttonStyle(.manta(.secondary))
+      Button("今すぐ整理") { store.tidy() }.mantaButtonStyle(.manta(.secondary))
     }.padding(20).frame(width: 320).background(Color.mantaSurface)
   }
 }

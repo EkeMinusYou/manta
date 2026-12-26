@@ -81,7 +81,7 @@ struct AutomationEditor: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
           } else if store.bots.isEmpty {
-            Button("担当する Bot を作成…") { creatingBot = true }.buttonStyle(.manta(.link))
+            Button("担当する Bot を作成…") { creatingBot = true }.mantaButtonStyle(.manta(.link))
           }
           SettingsLine(title: "繰り返し") {
             ChoiceMenu(
@@ -160,17 +160,17 @@ struct AutomationEditor: View {
     HStack(spacing: 12) {
       if existing != nil {
         Button("削除…", role: .destructive) { deleting = true }
-          .buttonStyle(.plain).foregroundStyle(.red)
+          .mantaButtonStyle(.plain).foregroundStyle(.red)
       }
       Spacer()
-      Button("キャンセル", role: .cancel) { dismiss() }.buttonStyle(.manta(.plain))
+      Button("キャンセル", role: .cancel) { dismiss() }.mantaButtonStyle(.manta(.plain))
         .keyboardShortcut(.cancelAction)
       Button(existing == nil ? "予約する" : "保存") {
         var updated = value
         if changedTime && existing?.nextRunAt == nil { updated.enabled = true }
         if !value.assigned { updated.unassign() }
         if store.saveSchedule(updated) { dismiss() }
-      }.buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s").disabled(!valid)
+      }.mantaButtonStyle(.manta(.primary, width: 86)).keyboardShortcut("s").disabled(!valid)
     }.frame(height: 64).padding(.horizontal, 26)
   }
 }

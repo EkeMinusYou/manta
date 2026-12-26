@@ -41,7 +41,7 @@ struct WorkerPanel: View {
               .foregroundStyle(Color.mantaMuted).lineSpacing(4)
             Button(empty ? "Bot の作業先を設定" : "新しい依頼") {
               if empty { store.openSettings(tab: .projects) } else { store.sheet = .work }
-            }.buttonStyle(.manta(.secondary))
+            }.mantaButtonStyle(.manta(.secondary))
           }
           if !active.isEmpty {
             heading("進行中", count: active.count)
@@ -61,7 +61,7 @@ struct WorkerPanel: View {
                 history = !showsHistory
               } label: {
                 Label(showsHistory ? "作業履歴を閉じる" : "作業履歴を開く", systemImage: "clock.arrow.circlepath")
-              }.buttonStyle(.manta(.link))
+              }.mantaButtonStyle(.manta(.link))
             }
           }
         }.padding(.horizontal, 17).padding(.vertical, 22)
@@ -122,11 +122,11 @@ struct WorkerInstruction: View {
       HStack {
         Spacer()
         Button("キャンセル", role: .cancel) { dismiss() }
-          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button("指示を送る") {
           store.followUp(job.id, instruction)
           if store.error == nil { dismiss() }
-        }.buttonStyle(.manta(.primary))
+        }.mantaButtonStyle(.manta(.primary))
           .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           .keyboardShortcut(.return, modifiers: .command)
       }
@@ -183,10 +183,10 @@ private struct WorkerCard: View {
               .help(job.project.path + "\n" + account)
           }
         }.frame(maxWidth: .infinity, minHeight: 94, alignment: .leading).contentShape(Rectangle())
-      }.buttonStyle(.plain).help(expanded ? "詳細を閉じる" : "作業ログと詳細を表示")
+      }.mantaButtonStyle(.plain).help(expanded ? "詳細を閉じる" : "作業ログと詳細を表示")
       if let approval {
         Button("確認内容を表示") { store.focusedApprovalID = approval.id }
-          .buttonStyle(.manta(.link))
+          .mantaButtonStyle(.manta(.link))
       } else if job.active || job.status == "失敗" {
         VStack(alignment: .leading, spacing: 8) {
           Hairline()
@@ -202,11 +202,11 @@ private struct WorkerCard: View {
         HStack(spacing: 9) {
           Button(action: followUp) {
             Label("追加指示", systemImage: "text.bubble").frame(maxWidth: .infinity)
-          }.buttonStyle(.manta(.secondary))
+          }.mantaButtonStyle(.manta(.secondary))
             .disabled(job.cleanupStartedAt != nil || (job.session == nil && !job.active && job.cleanedAt == nil))
           if job.active {
             Button("中断", role: .destructive) { store.stopJob(job.id) }
-              .buttonStyle(.manta(.outline, width: 80))
+              .mantaButtonStyle(.manta(.outline, width: 80))
           }
         }.padding(.top, job.active ? 16 : 0)
       }
@@ -267,7 +267,7 @@ private struct WorkerCard: View {
       Text(path).font(display.ui(13)).foregroundStyle(Color.mantaMuted).textSelection(.enabled)
       Button("Finder で表示") {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-      }.buttonStyle(.manta(.link))
+      }.mantaButtonStyle(.manta(.link))
     }
     if !job.choice.model.isEmpty { Text("モデル　" + job.choice.model).font(display.ui(13)) }
     if !job.choice.mode.isEmpty { Text("権限　" + job.choice.mode).font(display.ui(13)) }

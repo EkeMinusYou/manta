@@ -33,7 +33,7 @@ struct DelegationPanel: View {
         Spacer(minLength: 0)
         if store.approvals.count > 1 {
           Button("承認待ち \(store.approvals.count) 件") { store.navigate(.approvals) }
-            .buttonStyle(.manta(.link))
+            .mantaButtonStyle(.manta(.link))
         }
       }
       Text(verbatim: context).font(display.ui(13, .medium)).lineLimit(2)
@@ -48,12 +48,12 @@ struct DelegationPanel: View {
             .strokeBorder(editing ? display.accent.ink : Color.mantaLine).allowsHitTesting(false)
         }
       HStack(spacing: 14) {
-        Button("依頼文を編集") { editing = true }.buttonStyle(.manta(.link))
+        Button("依頼文を編集") { editing = true }.mantaButtonStyle(.manta(.link))
         Spacer(minLength: 0)
-        Button("見送る") { store.answer(approval, 1) }.buttonStyle(.manta(.plain))
+        Button("見送る") { store.answer(approval, 1) }.mantaButtonStyle(.manta(.plain))
         Button("Bot に依頼") {
           store.confirmDelegation(approval.id, task: text.wrappedValue)
-        }.buttonStyle(.manta(.primary, width: 125))
+        }.mantaButtonStyle(.manta(.primary, width: 125))
           .disabled(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
     }

@@ -14,7 +14,7 @@ struct ChatActionRow: View {
       .padding(.horizontal, 6)
       .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
       .contentShape(Rectangle())
-    }.buttonStyle(PanelButton())
+    }.mantaButtonStyle(PanelButton())
   }
 }
 
@@ -42,7 +42,7 @@ struct ChatBotIdentity: View {
         }.lineLimit(1).truncationMode(.middle)
       }.contentShape(Rectangle())
     }
-    .buttonStyle(.plain).help("Bot の概要とアカウント設定")
+    .mantaButtonStyle(.plain).help("Bot の概要とアカウント設定")
     .mantaPopover(isPresented: $showing, arrowEdge: .bottom) {
       VStack(spacing: 2) {
         ChatActionRow(title: "Bot の概要", icon: "person.text.rectangle") {
@@ -67,7 +67,7 @@ struct ComposerAddButton: View {
     Button { showing.toggle() } label: {
       Image(systemName: "plus").font(.system(size: 17, weight: .medium))
     }
-    .buttonStyle(PanelButton(selected: showing))
+    .mantaButtonStyle(PanelButton(selected: showing))
     .accessibilityLabel("画像を添付・依頼").help("画像を添付・依頼")
     .mantaPopover(isPresented: $showing, arrowEdge: .top) {
       ComposerActions(canDelegate: store.page == .chat && store.mainBotID == botID) { action in

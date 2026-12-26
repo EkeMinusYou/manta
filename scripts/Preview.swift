@@ -221,6 +221,15 @@ enum Preview {
     }
     store.setReadingWidth(.init(position: 72))
     store.viewport.width = 1680
+    let focusSample = HStack(spacing: 34) {
+      ForEach([false, true], id: \.self) { keyboard in
+        Button {} label: { Image(systemName: "xmark") }
+          .mantaButtonStyle(PanelButton())
+          .overlay { if keyboard { ButtonFocusRing() } }
+      }
+    }.frame(width: 168, height: 70).background(Color.mantaSurface)
+    try render(focusSample, store, "focus-light", 168, 70)
+    try render(focusSample, store, "focus-dark", 168, 70, dark: true)
     try render(ReadingWidthPopover(), store, "reading-width", 356, 146)
     try render(ContentView(), store, "width-monitor", 2980, 1400, dark: true)
     var split = store.appearance

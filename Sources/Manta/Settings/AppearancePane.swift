@@ -50,7 +50,7 @@ struct AppearancePane: View {
                 .font(display.ui(14, selected ? .bold : .medium))
                 .foregroundStyle(selected ? display.accent.ink : .mantaInk)
             }.contentShape(Rectangle())
-          }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+          }.mantaButtonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
         }
       }.padding(.top, 24)
       HStack {

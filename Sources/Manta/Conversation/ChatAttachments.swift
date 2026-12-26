@@ -104,11 +104,11 @@ struct ChatAttachments: View {
         Text(verbatim: first.text.isEmpty ? "画像 \(first.images.count)枚" : first.text).lineLimit(1)
         Spacer(minLength: 0)
         if !store.busy {
-          Button("再送") { store.sendNext(store.selected) }.buttonStyle(.manta(.link))
+          Button("再送") { store.sendNext(store.selected) }.mantaButtonStyle(.manta(.link))
         }
         Button { store.outbox[store.selected]?.removeFirst() } label: {
           Image(systemName: "xmark")
-        }.buttonStyle(PanelButton()).help("先頭の送信を取り消す")
+        }.mantaButtonStyle(PanelButton()).help("先頭の送信を取り消す")
       }.foregroundStyle(Color.mantaMuted)
     }
     if !store.draftImages.isEmpty {
@@ -120,7 +120,7 @@ struct ChatAttachments: View {
               Button { store.draftImages.removeAll { $0.id == image.id } } label: {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 18))
                   .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.8))
-              }.buttonStyle(.plain).help("添付を外す").accessibilityLabel("添付を外す")
+              }.mantaButtonStyle(.plain).help("添付を外す").accessibilityLabel("添付を外す")
             }
         }
       }

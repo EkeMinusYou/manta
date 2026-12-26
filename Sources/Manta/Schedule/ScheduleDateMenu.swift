@@ -30,7 +30,7 @@ struct ScheduleDatePanel: View {
       HStack(spacing: 10) {
         Text(draft.monthTitle).font(display.ui(16, .bold))
         Spacer()
-        Button("今日") { draft.choose(now) }.buttonStyle(.manta(.link))
+        Button("今日") { draft.choose(now) }.mantaButtonStyle(.manta(.link))
         navigation(-1, label: "前の月")
         navigation(1, label: "次の月")
       }.frame(height: 32)
@@ -53,9 +53,9 @@ struct ScheduleDatePanel: View {
       Hairline().padding(.top, 8).padding(.bottom, 18)
       HStack {
         Spacer()
-        Button("キャンセル") { dismiss() }.buttonStyle(.manta(.plain))
+        Button("キャンセル") { dismiss() }.mantaButtonStyle(.manta(.plain))
           .keyboardShortcut(.cancelAction)
-        Button("決定") { commit() }.buttonStyle(.manta(.primary, width: 88))
+        Button("決定") { commit() }.mantaButtonStyle(.manta(.primary, width: 88))
           .disabled(draft.result == nil)
       }
     }.padding(16).frame(width: 336).background(Color.mantaSurface)
@@ -81,7 +81,7 @@ struct ScheduleDatePanel: View {
               .font(display.ui(14, chosen || today ? .bold : .medium)).monospacedDigit()
               .frame(width: 32, height: 32).contentShape(Rectangle())
           }
-          .buttonStyle(DayButton(chosen: chosen, today: today))
+          .mantaButtonStyle(DayButton(chosen: chosen, today: today))
           .accessibilityLabel(draft.monthTitle + "\(calendar.component(.day, from: date))日")
           .accessibilityAddTraits(chosen ? .isSelected : [])
         } else {
@@ -110,7 +110,7 @@ struct ScheduleDatePanel: View {
       draft.browse(offset)
     } label: {
       Image(systemName: offset < 0 ? "chevron.left" : "chevron.right")
-    }.buttonStyle(PanelButton()).accessibilityLabel(label).help(label)
+    }.mantaButtonStyle(PanelButton()).accessibilityLabel(label).help(label)
   }
 
   private func commit() {

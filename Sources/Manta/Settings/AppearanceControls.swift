@@ -19,7 +19,7 @@ struct Segments<Value: Hashable>: View {
             .frame(maxWidth: .infinity, minHeight: 30)
             .background(selected ? Color.mantaCard : .clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+        }.mantaButtonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
       }
     }.padding(3).background(Color.mantaSegments, in: RoundedRectangle(cornerRadius: 9))
       .accessibilityElement(children: .contain).accessibilityLabel(label)
@@ -42,7 +42,7 @@ struct Swatches: View {
                   .foregroundStyle(.white)
               }
             }
-        }.buttonStyle(.plain).accessibilityLabel(color.name).help(color.name)
+        }.mantaButtonStyle(.plain).accessibilityLabel(color.name).help(color.name)
           .accessibilityAddTraits(selection == color ? .isSelected : [])
       }
     }
@@ -90,7 +90,7 @@ struct NumberField: View {
       Image(systemName: delta > 0 ? "plus" : "minus")
         .font(.system(size: 13, weight: .medium)).foregroundStyle(Color.mantaMuted)
         .frame(width: 34, height: 36).contentShape(Rectangle())
-    }.buttonStyle(.plain).buttonRepeatBehavior(.enabled)
+    }.mantaButtonStyle(.plain).buttonRepeatBehavior(.enabled)
       .disabled(delta > 0 ? value == range.upperBound : value == range.lowerBound)
       .accessibilityLabel(label + (delta > 0 ? "を増やす" : "を減らす"))
   }

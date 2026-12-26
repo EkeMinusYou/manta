@@ -138,7 +138,7 @@ struct MessageImageView: View {
                 .padding(7)
             }
         }
-        .buttonStyle(.plain)
+        .mantaButtonStyle(.plain)
         .help("画像を拡大")
         .accessibilityLabel("\(reference.label)を拡大")
       } else {

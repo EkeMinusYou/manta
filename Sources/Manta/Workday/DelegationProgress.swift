@@ -67,7 +67,7 @@ private struct DelegatedBotRow: View {
       }
       if active {
         Button { stopping = true } label: { Image(systemName: "stop.circle") }
-          .buttonStyle(PanelButton()).foregroundStyle(Color.mantaMuted)
+          .mantaButtonStyle(PanelButton()).foregroundStyle(Color.mantaMuted)
           .help("\(entry.name) の依頼を中断").accessibilityLabel("\(entry.name) の依頼を中断")
           .alert("\(entry.name) の依頼を中断しますか？", isPresented: $stopping) {
             Button("キャンセル", role: .cancel) {}
@@ -105,7 +105,7 @@ private struct ProgressEntry: View {
             .foregroundStyle(warning ? Color.mantaWarning : display.accent.ink).fixedSize()
           Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Color.mantaMuted)
         }.padding(.vertical, 8).frame(minHeight: 63)
-      }.buttonStyle(DeskRowStyle())
+      }.mantaButtonStyle(DeskRowStyle())
     }
   }
 }

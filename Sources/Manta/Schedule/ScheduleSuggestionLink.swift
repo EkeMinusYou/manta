@@ -39,7 +39,7 @@ struct ScheduleSuggestionLink: View {
         }
         .padding(15).background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 12))
       }
-      .buttonStyle(DeskRowStyle()).frame(maxWidth: 680)
+      .mantaButtonStyle(DeskRowStyle()).frame(maxWidth: 680)
       Spacer(minLength: 0)
     }.padding(.leading, layout.compactHeight ? 14 : 43)
   }

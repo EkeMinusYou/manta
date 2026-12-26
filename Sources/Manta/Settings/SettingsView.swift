@@ -142,7 +142,7 @@ struct SettingsView: View {
           .font(display.ui(14, .semibold))
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      .buttonStyle(SettingsNavButton())
+      .mantaButtonStyle(SettingsNavButton())
       .keyboardShortcut(.cancelAction)
       .help("Manta に戻る（Esc）")
       .padding(.top, 38).padding(.bottom, 16)
@@ -166,7 +166,7 @@ struct SettingsView: View {
                   Text(entry.rawValue).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
               }
-              .buttonStyle(SettingsNavButton(selected: page == entry))
+              .mantaButtonStyle(SettingsNavButton(selected: page == entry))
               .accessibilityAddTraits(page == entry ? .isSelected : [])
             }
           }
@@ -180,7 +180,7 @@ struct SettingsView: View {
             } label: {
               Image(systemName: "plus")
             }
-            .buttonStyle(PanelButton()).accessibilityLabel("新しい Bot")
+            .mantaButtonStyle(PanelButton()).accessibilityLabel("新しい Bot")
             .help("新しい Bot（⌘N）").keyboardShortcut("n")
           }.padding(.leading, 12).padding(.trailing, 5)
         }
@@ -208,7 +208,7 @@ struct SettingsView: View {
         if unsaved { Circle().fill(display.accent.ink).frame(width: 6, height: 6) }
       }
     }
-    .buttonStyle(SettingsNavButton(selected: selected, height: 48))
+    .mantaButtonStyle(SettingsNavButton(selected: selected, height: 48))
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityValue(unsaved ? "未保存" : "")
     .help(bot.name)
@@ -224,10 +224,10 @@ struct SettingsView: View {
         Spacer(minLength: 0)
         if changed {
           Button("元に戻す", action: reload)
-            .buttonStyle(.manta(.link)).fixedSize()
+            .mantaButtonStyle(.manta(.link)).fixedSize()
         }
         Button("保存") { _ = save() }
-          .buttonStyle(.manta(.primary, width: 86)).fixedSize()
+          .mantaButtonStyle(.manta(.primary, width: 86)).fixedSize()
           .disabled(!changed || !valid)
           .keyboardShortcut("s")
       } else {
@@ -237,14 +237,14 @@ struct SettingsView: View {
         if page == .skills || page == .mcp {
           Button { resourceRevision += 1 } label: {
             Label("再読み込み", systemImage: "arrow.clockwise")
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
         if page == .appearance {
           Button {
             resetting = true
           } label: {
             Label("既定に戻す", systemImage: "arrow.counterclockwise")
-          }.buttonStyle(.manta(.link)).disabled(display == DisplayPreferences())
+          }.mantaButtonStyle(.manta(.link)).disabled(display == DisplayPreferences())
         }
       }
     }
@@ -269,7 +269,7 @@ struct SettingsView: View {
           Text("Bot を作成すると、会話とワーカーを設定できます。")
             .foregroundStyle(Color.mantaMuted)
           Button("新しい Bot を作成…") { navigate(.newBot) }
-            .buttonStyle(.manta(.primary)).padding(.top, 16)
+            .mantaButtonStyle(.manta(.primary)).padding(.top, 16)
         }
       case .skills, .mcp:
         ResourceSettings(kind: page == .skills ? .skills : .mcp, selected: $resourceAccount,
@@ -365,7 +365,7 @@ private struct ProjectSettings: View {
       } label: {
         Label("フォルダを追加…", systemImage: "plus")
       }
-      .buttonStyle(.manta(.secondary, width: 165))
+      .mantaButtonStyle(.manta(.secondary, width: 165))
     }
     Text("担当するフォルダは左の Bot を選び、「作業先」で指定します。")
       .lineSpacing(4).foregroundStyle(Color.mantaMuted).padding(.vertical, 22)
@@ -383,7 +383,7 @@ private struct ProjectSettings: View {
           }
         Spacer(minLength: 0)
         Button("登録解除") { removing = project }
-          .buttonStyle(.manta(.plain)).fixedSize().accessibilityLabel(project.name + "の登録を解除")
+          .mantaButtonStyle(.manta(.plain)).fixedSize().accessibilityLabel(project.name + "の登録を解除")
       }.frame(minHeight: 83)
       Hairline()
     }

@@ -115,7 +115,7 @@ struct ResourceTransferSheet: View {
       HStack {
         if saving { ProgressView().controlSize(.small) }
         Spacer()
-        Button("キャンセル") { dismiss() }.buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+        Button("キャンセル") { dismiss() }.mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button(label) {
           saving = true
           Task {
@@ -125,7 +125,7 @@ struct ResourceTransferSheet: View {
               dismiss()
             } catch { issue = error.localizedDescription }
           }
-        }.buttonStyle(.manta(.primary, width: 112))
+        }.mantaButtonStyle(.manta(.primary, width: 112))
           .keyboardShortcut(.defaultAction)
       }.padding(.top, 4)
     }
@@ -168,6 +168,6 @@ struct ResourceTransferSheet: View {
         Spacer(minLength: 0)
       }.padding(12).contentShape(Rectangle())
         .background(selected ? display.accent.tint : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }.mantaButtonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
   }
 }

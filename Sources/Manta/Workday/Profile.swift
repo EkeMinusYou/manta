@@ -35,16 +35,16 @@ struct Profile: View {
         Spacer(minLength: 0)
         Button { store.openBotChat(bot.id) } label: {
           Label("チャットを開く", systemImage: "bubble.left.and.bubble.right")
-        }.buttonStyle(.manta(.primary)).fixedSize()
+        }.mantaButtonStyle(.manta(.primary)).fixedSize()
       }
       if bot.main.accountID.isEmpty {
-        Button("アカウントを設定") { store.openConversationSettings() }.buttonStyle(.manta(.secondary))
+        Button("アカウントを設定") { store.openConversationSettings() }.mantaButtonStyle(.manta(.secondary))
       }
       Hairline()
       HStack {
         DeskTitle("仕事の進め方", size: 18)
         Spacer()
-        Button("人格を編集") { editor = .soul }.buttonStyle(.manta(.link)).disabled(store.busy)
+        Button("人格を編集") { editor = .soul }.mantaButtonStyle(.manta(.link)).disabled(store.busy)
       }
       if store.soul.isEmpty {
         DeskNote("仕事の進め方や話し方を SOUL.md に書いておけます。")
@@ -53,8 +53,8 @@ struct Profile: View {
       HStack {
         DeskTitle("担当する仕事", size: 18)
         Spacer()
-        Button("新しい依頼") { store.sheet = .work }.buttonStyle(.manta(.link))
-        Button("予約を追加") { store.editSchedule(botID: bot.id) }.buttonStyle(.manta(.link))
+        Button("新しい依頼") { store.sheet = .work }.mantaButtonStyle(.manta(.link))
+        Button("予約を追加") { store.editSchedule(botID: bot.id) }.mantaButtonStyle(.manta(.link))
       }
       if schedules.isEmpty && active.isEmpty { DeskNote("進行中の仕事や予約はありません。") }
       VStack(spacing: 0) {
@@ -70,7 +70,7 @@ struct Profile: View {
         }
         Button("すべての依頼と結果を見る") {
           store.navigate(.requests)
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }
     }
     .mantaSheet(item: $editor) { target in NoteEditor(target: target, initial: store.soul) }
@@ -88,7 +88,7 @@ struct ProfileNotes: View {
       HStack {
         DeskTitle("覚えていること", size: 18)
         Spacer()
-        Button("編集") { editor = .memory }.buttonStyle(.manta(.link)).disabled(store.busy)
+        Button("編集") { editor = .memory }.mantaButtonStyle(.manta(.link)).disabled(store.busy)
       }
       let notes = store.memorySections.filter { $0.itemText != nil }
       if notes.isEmpty {
@@ -104,7 +104,7 @@ struct ProfileNotes: View {
             Text(source.date, format: .dateTime.month().day())
             Text("元のやり取り")
             Image(systemName: "chevron.right").font(.caption)
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
       }
       Hairline()
@@ -121,7 +121,7 @@ struct ProfileNotes: View {
       ForEach(store.accounts.filter { bot.allowed.contains($0.id) }) { account in
         Text(account.label).font(display.ui(14, .medium)).textSelection(.enabled)
       }
-      Button("担当と権限を設定") { store.openSettings() }.buttonStyle(.manta(.link))
+      Button("担当と権限を設定") { store.openSettings() }.mantaButtonStyle(.manta(.link))
       Hairline()
       DeskNote("会話と記憶は Bot ごとに保存します。共通の方針と記憶はプロフィールの設定で編集できます。")
     }

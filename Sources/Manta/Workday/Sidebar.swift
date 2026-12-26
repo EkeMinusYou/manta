@@ -38,7 +38,7 @@ struct DeskSidebar: View {
         }
         Spacer(minLength: 0)
         Button(action: hide) { Image(systemName: "sidebar.left") }
-          .buttonStyle(PanelButton()).help("サイドバーを隠す").accessibilityLabel("サイドバーを隠す")
+          .mantaButtonStyle(PanelButton()).help("サイドバーを隠す").accessibilityLabel("サイドバーを隠す")
       }.frame(height: compact ? 40 : 46).padding(.trailing, 2)
       if display.showsTitle && !compact {
         Text("Manta").font(display.ui(24, .bold))
@@ -74,11 +74,11 @@ struct DeskSidebar: View {
               Spacer()
               Button { store.sheet = .newBot } label: { Image(systemName: "plus") }
                 .keyboardShortcut("n", modifiers: .command)
-                .buttonStyle(PanelButton()).help("新しい Bot（⌘N）").accessibilityLabel("新しい Bot")
+                .mantaButtonStyle(PanelButton()).help("新しい Bot（⌘N）").accessibilityLabel("新しい Bot")
             }.frame(height: 29).padding(.leading, 12).padding(.trailing, 2)
             if store.bots.isEmpty {
               Button("最初の Bot を作成") { store.sheet = .newBot }
-                .buttonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
+                .mantaButtonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 7)
             }
             if let main = store.mainBot, let index = store.bots.firstIndex(of: main) {
@@ -104,7 +104,7 @@ struct DeskSidebar: View {
                  warning: true)
       Button { store.openSettings(store.bots.isEmpty ? .accounts : .bot) } label: {
         rowLabel("設定", icon: "gearshape")
-      }.buttonStyle(DeskRowStyle()).help("設定（⌘,）")
+      }.mantaButtonStyle(DeskRowStyle()).help("設定（⌘,）")
     }
     .padding(.horizontal, 10).padding(.bottom, 9)
     .background(SidebarBackground())
@@ -123,7 +123,7 @@ struct DeskSidebar: View {
       rowLabel(page.title, icon: page.symbol, count: count,
                warning: warning || count == "要確認", selected: current == page)
     }
-    .buttonStyle(DeskRowStyle(selected: current == page))
+    .mantaButtonStyle(DeskRowStyle(selected: current == page))
     .accessibilityAddTraits(current == page ? .isSelected : [])
     .help(page.title
           + (count == "–" ? " · 未接続" : count == "…" ? " · 未確認" : ""))
@@ -163,7 +163,7 @@ struct DeskSidebar: View {
         }.lineLimit(1)
         Spacer(minLength: 0)
       }.padding(.horizontal, 12).padding(.vertical, 4)
-    }.buttonStyle(DeskRowStyle(selected: selected)).help(review.scope + "\n" + review.title)
+    }.mantaButtonStyle(DeskRowStyle(selected: selected)).help(review.scope + "\n" + review.title)
   }
 
   private func botRow(_ bot: Bot, colorIndex: Int) -> some View {
@@ -192,7 +192,7 @@ struct DeskSidebar: View {
         }
       }
       .padding(.horizontal, 10).padding(.vertical, compact ? 3 : 7)
-    }.buttonStyle(DeskRowStyle(selected: selected))
+    }.mantaButtonStyle(DeskRowStyle(selected: selected))
       .help(bot.name + " · " + bot.responsibility + (main ? " · メイン担当" : "") + (working ? " · 実行中" : ""))
       .accessibilityAddTraits(selected ? .isSelected : [])
       .contextMenu {

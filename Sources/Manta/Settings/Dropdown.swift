@@ -76,13 +76,14 @@ struct DropdownButton<Content: View>: View {
   @State private var hovering = false
   @State private var width: CGFloat = 0
   @FocusState private var focused: Bool
+  private var showFocus: Bool { focused && ButtonFocus.shared.keyboard }
 
   var body: some View {
     Button {
       presented.toggle()
     } label: {
       if style == .field {
-        caption.fieldBorder(focused: presented || focused, menu: true)
+        caption.fieldBorder(focused: presented || showFocus, menu: true)
       } else {
         let outline = RoundedRectangle(cornerRadius: 8)
         caption
@@ -93,8 +94,8 @@ struct DropdownButton<Content: View>: View {
               ? display.accent.tint : (style == .outline ? Color.mantaCard : .clear),
             in: outline)
           .overlay {
-            if style == .outline || focused {
-              outline.strokeBorder(focused || presented ? display.accent.ink : Color.mantaLine)
+            if style == .outline || showFocus {
+              outline.strokeBorder(showFocus || presented ? display.accent.ink : Color.mantaLine)
             }
           }.contentShape(Rectangle())
       }

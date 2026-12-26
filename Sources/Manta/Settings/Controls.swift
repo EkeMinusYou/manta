@@ -91,7 +91,7 @@ struct SelectionBox: ToggleStyle {
       .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
       .contentShape(Rectangle())
     }
-    .buttonStyle(SelectionRowButton(selected: configuration.isOn))
+    .mantaButtonStyle(SelectionRowButton(selected: configuration.isOn))
     .accessibilityRepresentation {
       Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.checkbox)
     }
@@ -142,7 +142,7 @@ struct MantaSwitch: ToggleStyle {
             value: configuration.isOn)
       }.frame(minHeight: 30).contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .mantaButtonStyle(.plain)
     .accessibilityRepresentation {
       Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
     }

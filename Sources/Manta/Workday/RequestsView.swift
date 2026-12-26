@@ -32,12 +32,12 @@ struct RequestsView: View {
         Spacer(minLength: 0)
         HStack(spacing: 8) {
           Button { filtering = true } label: { Image(systemName: "magnifyingglass") }
-            .buttonStyle(.plain).keyboardShortcut("f").help("検索（⌘F）").accessibilityLabel("依頼を検索")
+            .mantaButtonStyle(.plain).keyboardShortcut("f").help("検索（⌘F）").accessibilityLabel("依頼を検索")
           TextField("依頼・担当・結果を検索", text: $store.requestFilter)
             .textFieldStyle(.plain).font(display.ui(13)).focused($filtering)
           if !store.requestFilter.isEmpty {
             Button { store.requestFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
-              .buttonStyle(.plain).help("検索を解除").accessibilityLabel("検索を解除")
+              .mantaButtonStyle(.plain).help("検索を解除").accessibilityLabel("検索を解除")
           }
         }.foregroundStyle(Color.mantaMuted).fieldBorder(focused: filtering).frame(maxWidth: 290)
       }.padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 10)
@@ -106,14 +106,14 @@ struct RequestsView: View {
     VStack(alignment: .leading, spacing: 15) {
       if !store.requestFilter.isEmpty {
         DeskTitle("一致する依頼がありません")
-        Button("検索を解除") { store.requestFilter = "" }.buttonStyle(.manta(.link))
+        Button("検索を解除") { store.requestFilter = "" }.mantaButtonStyle(.manta(.link))
       } else if store.scheduledOnly {
         DeskTitle("予約の実行履歴はまだありません")
-        Button("スケジュールを見る") { store.navigate(.schedules) }.buttonStyle(.manta(.link))
+        Button("スケジュールを見る") { store.navigate(.schedules) }.mantaButtonStyle(.manta(.link))
       } else {
         DeskTitle("依頼した仕事はここに残ります")
         DeskNote("チャットで作った資料、ワーカーに任せた作業、予約した仕事の結果をまとめて確認できます。")
-        Button("チャットを開く") { store.navigate(.chat) }.buttonStyle(.manta(.secondary))
+        Button("チャットを開く") { store.navigate(.chat) }.mantaButtonStyle(.manta(.secondary))
       }
     }.padding(.top, 34)
   }
@@ -191,7 +191,7 @@ struct WorkRow: View {
           Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Color.mantaMuted)
         }.padding(.horizontal, 12).padding(.vertical, 19)
       }
-      .buttonStyle(DeskRowStyle())
+      .mantaButtonStyle(DeskRowStyle())
       .overlay(alignment: .bottom) { Hairline().padding(.leading, 92) }
     }
   }
@@ -259,13 +259,13 @@ struct RequestDetails: View {
                 Text(verbatim: String(job.log.suffix(1700))).textSelection(.enabled)
                   .font(.system(.body, design: .monospaced))
               }
-              Button("作業ログと追加指示を開く") { store.showJob(job) }.buttonStyle(.manta(.link))
+              Button("作業ログと追加指示を開く") { store.showJob(job) }.mantaButtonStyle(.manta(.link))
             }
           }
         }
       } else {
         DeskNote("この依頼は一覧から外れています。")
-        Button("依頼と結果へ") { store.navigate(.requests, push: false) }.buttonStyle(.manta(.link))
+        Button("依頼と結果へ") { store.navigate(.requests, push: false) }.mantaButtonStyle(.manta(.link))
       }
     }
   }
@@ -315,10 +315,10 @@ struct RequestOrigin: View {
       if let source = item.source {
         Button { store.showMessage(in: source.conversation, id: source.message) } label: {
           Label("元の発言を読む", systemImage: "bubble.left.and.bubble.right")
-        }.buttonStyle(.manta(.link))
+        }.mantaButtonStyle(.manta(.link))
       }
       if let owner = item.ownerID, store.bots.contains(where: { $0.id == owner }) {
-        Button("担当を見る") { store.navigate(.profile, botID: owner) }.buttonStyle(.manta(.link))
+        Button("担当を見る") { store.navigate(.profile, botID: owner) }.mantaButtonStyle(.manta(.link))
       }
       if let run = item.run {
         Hairline()

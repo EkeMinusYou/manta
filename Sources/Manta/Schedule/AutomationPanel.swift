@@ -53,7 +53,7 @@ struct AutomationPanel: View {
         InspectorHeading(title: "予約", action: "予約を追加") {
           editing = Automation(botID: botID)
         }
-        Button("すべてのスケジュール") { store.navigate(.schedules) }.buttonStyle(.manta(.link))
+        Button("すべてのスケジュール") { store.navigate(.schedules) }.mantaButtonStyle(.manta(.link))
         if let error = scheduler.error {
           Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Color.mantaWarning)
         }
@@ -61,7 +61,7 @@ struct AutomationPanel: View {
           Text("次の予約はありません。明日のリリース確認や、毎週の進捗報告を予約できます。")
             .lineSpacing(5).foregroundStyle(Color.mantaMuted).padding(.horizontal, 4)
           Button("予約を追加…") { editing = Automation(botID: botID) }
-            .buttonStyle(.manta(.secondary))
+            .mantaButtonStyle(.manta(.secondary))
         } else {
           heading("次の実行")
           ForEach(upcoming) { entry in
@@ -73,7 +73,7 @@ struct AutomationPanel: View {
             showingHistory.toggle()
           } label: {
             Label(showingHistory ? "実行履歴を閉じる" : "実行履歴を開く", systemImage: "clock.arrow.circlepath")
-          }.buttonStyle(.manta(.link)).padding(.top, 16)
+          }.mantaButtonStyle(.manta(.link)).padding(.top, 16)
           if showingHistory {
             ForEach(runs) { run in
               history(run)
@@ -137,7 +137,7 @@ struct AutomationPanel: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .mantaButtonStyle(.plain)
     .onHover { inside in
       if inside { hovered = value.id } else if hovered == value.id { hovered = nil }
     }
@@ -164,12 +164,12 @@ struct AutomationPanel: View {
           Spacer()
           Image(systemName: expanded == run.id ? "chevron.up" : "chevron.down")
         }.contentShape(Rectangle())
-      }.buttonStyle(.plain)
+      }.mantaButtonStyle(.plain)
       Text(run.startedAt, format: .dateTime.year().month().day().hour().minute())
         .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
       if expanded == run.id {
         MessageBody(text: run.result ?? "実行中")
-        Button("依頼と結果で開く") { store.navigate(.request(run.workID)) }.buttonStyle(.manta(.link))
+        Button("依頼と結果で開く") { store.navigate(.request(run.workID)) }.mantaButtonStyle(.manta(.link))
       } else {
         Text(run.result ?? "実行中").lineLimit(2).foregroundStyle(Color.mantaMuted)
       }

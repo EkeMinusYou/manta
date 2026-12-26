@@ -43,6 +43,7 @@
 - `desk-proposal` と `desk-confirmed` は未登録と登録後の予約を区別する。`desk-no-services`、`desk-stale`、`desk-share` で未接続、取得失敗、送信前の確認を見る。
 - `reading-wide` と `reading-compact` で、パスが多い報告でも見出しと要点を追えるか、箇条書きの折り返しが各項目の本文に揃うかを見る。同じ依頼の連続投稿では名前とアイコンを一度だけ出し、時刻と返信・コピーは発言ごとに残す。
 - `desk-chat`、`desk-chat-compact`、`desk-large-chat-compact` で、上部の Bot 名とアカウント、下部の「＋」と送信ボタンを確認する。`desk-add-main` と `desk-add-bot` を比べ、「Bot に依頼」がメイン担当だけにあることを確かめる。
+- `focus-light` と `focus-dark` は同じ閉じるボタンの通常時（左）とキーボード移動時（右）の見本。ボタンには `mantaButtonStyle` を使い、マウスを押したらフォーカス枠を隠す。Tab 移動は維持する。静止画では実際のフォーカス移動は検証できない。
 - `syntax-light` と `syntax-dark` で、本文中のコード、構文の色、行間、コピーの位置を見比べる。色を外しても書体と背景で本文とコードを区別できるようにする。
 - `code-conversation` と `code-compact` で送信側と回答側の表示を比べる。`code-streaming` で閉じる前のコードブロック、`code-folded` で長い貼り付け、`code-large` で文字を拡大したときの長い行と単色の出力を確認する。
 - `desk-github-shared` は共通の GitHub App を設定した配布版。登録手順を経ずにインストール先を選び、ログインできることを確認する。

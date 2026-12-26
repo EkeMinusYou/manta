@@ -481,7 +481,7 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
         }
-        .buttonStyle(.plain)
+        .mantaButtonStyle(.plain)
         .help(Self.quoteTitle)
         .padding(5)
     )

@@ -33,7 +33,7 @@ struct BotRequest: View {
         VStack(alignment: .leading, spacing: 12) {
           Text("開発や調査を担当する Bot を追加できます。")
             .font(display.ui(14)).foregroundStyle(Color.mantaMuted)
-          Button("Bot を追加") { adding = true }.buttonStyle(.manta(.secondary))
+          Button("Bot を追加") { adding = true }.mantaButtonStyle(.manta(.secondary))
         }.padding(.vertical, 16)
       } else {
         ScrollView {
@@ -52,7 +52,7 @@ struct BotRequest: View {
                     store.sheet = nil
                     store.openSettings()
                     store.settingsBotID = bot.id
-                  }.buttonStyle(.manta(.link))
+                  }.mantaButtonStyle(.manta(.link))
                 }.frame(height: 64).padding(.horizontal, 16)
                   .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 10))
               }
@@ -72,14 +72,14 @@ struct BotRequest: View {
         Button("キャンセル", role: .cancel) {
           store.delegationDrafts[store.mainBotID] = nil
           dismiss()
-        }.buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+        }.mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button(targets.isEmpty ? "依頼する" : "\(targets.count) 件に依頼") {
           if store.requestDelegation(to: targets, task: request) {
             store.delegationDrafts[store.mainBotID] = nil
             if store.draft == request && store.reply == nil { store.draft = "" }
             dismiss()
           }
-        }.buttonStyle(.manta(.primary, width: 132))
+        }.mantaButtonStyle(.manta(.primary, width: 132))
           .keyboardShortcut(.return, modifiers: .command)
           .disabled(targets.isEmpty || targets.count != selected.count ||
                     request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

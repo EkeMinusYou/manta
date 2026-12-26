@@ -26,7 +26,7 @@ struct InspectorHeading: View {
       Text(title).font(display.ui(18, .bold)).accessibilityAddTraits(.isHeader)
       Spacer()
       Button(action: add) { Image(systemName: "plus").font(.system(size: 15)) }
-        .buttonStyle(PanelButton()).help(action).accessibilityLabel(action)
+        .mantaButtonStyle(PanelButton()).help(action).accessibilityLabel(action)
     }.padding(.leading, 4).padding(.trailing, -3)
   }
 }
@@ -97,7 +97,7 @@ struct ContentView: View {
                   }
                   if bot.main.accountID.isEmpty {
                     Button("会話用のアカウントを設定") { store.openConversationSettings() }
-                      .buttonStyle(.manta(.primary)).padding(.bottom, 20)
+                      .mantaButtonStyle(.manta(.primary)).padding(.bottom, 20)
                   } else {
                     ConversationComposer(bot: bot)
                   }
@@ -229,7 +229,7 @@ struct ContentView: View {
         .frame(maxWidth: 360)
       Button(bot == nil ? "Bot を作成" : "アカウントを設定") {
         if bot == nil { store.sheet = .newBot } else { store.openSettings() }
-      }.buttonStyle(.manta(.primary))
+      }.mantaButtonStyle(.manta(.primary))
     }
     .padding(24)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -244,7 +244,7 @@ struct ContentView: View {
         } label: {
           Image(systemName: "sidebar.left")
         }
-        .buttonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
+        .mantaButtonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
       }
       if !store.backStack.isEmpty {
         DeskBackButton()
@@ -261,7 +261,7 @@ struct ContentView: View {
           Image(systemName: "magnifyingglass")
         }
         .keyboardShortcut("f", modifiers: .command).disabled(store.bot == nil)
-        .buttonStyle(PanelButton()).help("履歴を検索").accessibilityLabel("履歴を検索")
+        .mantaButtonStyle(PanelButton()).help("履歴を検索").accessibilityLabel("履歴を検索")
       }
       if store.bot != nil {
         Button {
@@ -269,7 +269,7 @@ struct ContentView: View {
         } label: {
           Image(systemName: "arrow.left.and.right")
         }
-        .buttonStyle(PanelButton(selected: adjustingWidth))
+        .mantaButtonStyle(PanelButton(selected: adjustingWidth))
         .help("読み幅を調整").accessibilityLabel("読み幅を調整")
         .mantaPopover(isPresented: $adjustingWidth, arrowEdge: .bottom) {
           ReadingWidthPopover()
@@ -284,7 +284,7 @@ struct ContentView: View {
               if tab == .work && running > 0 { Text("\(running)").monospacedDigit() }
             }.padding(.horizontal, compact ? 3 : 8)
               .frame(minWidth: compact ? nil : 74).fixedSize()
-          }.buttonStyle(PanelButton(selected: detail == tab))
+          }.mantaButtonStyle(PanelButton(selected: detail == tab))
             .accessibilityLabel(tab.rawValue)
             .accessibilityAddTraits(detail == tab ? .isSelected : [])
         }
@@ -314,7 +314,7 @@ struct ContentView: View {
           } label: {
             Label("新しい依頼", systemImage: "plus")
           }
-          .buttonStyle(.manta(.link))
+          .mantaButtonStyle(.manta(.link))
           .help("ワーカーに依頼（⇧⌘N）")
         }
         Button {
@@ -322,7 +322,7 @@ struct ContentView: View {
         } label: {
           Image(systemName: "xmark")
         }
-        .buttonStyle(PanelButton()).help("パネルを閉じる").accessibilityLabel("パネルを閉じる")
+        .mantaButtonStyle(PanelButton()).help("パネルを閉じる").accessibilityLabel("パネルを閉じる")
       }
       .padding(.leading, 21).padding(.trailing, 16).frame(height: 64)
       Hairline()

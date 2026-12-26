@@ -17,7 +17,7 @@ struct InboxView: View {
         DeskNote(store.page == .reviews
                  ? "GitHub または Gitea を連携すると、自分宛てのレビュー依頼がここに並びます。GitHub はアカウント全体から探せます。"
                  : ServiceKind.slack.explanation)
-        Button("サービスを連携") { store.navigate(.services) }.buttonStyle(.manta(.secondary))
+        Button("サービスを連携") { store.navigate(.services) }.mantaButtonStyle(.manta(.secondary))
       } else if store.page == .reviews {
         DeskTitle("あなた宛てのレビュー")
         list(hub.reviews, empty: confirmed ? "確認した範囲に個人宛てのレビュー依頼はありません。" : nil)
@@ -28,7 +28,7 @@ struct InboxView: View {
         if !hub.dismissed.isEmpty {
           Button(past ? "返信不要の投稿を隠す" : "返信不要にした投稿を見る（\(hub.dismissed.count)）") {
             past.toggle()
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
           if past { list(hub.dismissed, empty: nil) }
         }
       } else {
@@ -41,7 +41,7 @@ struct InboxView: View {
           HStack {
             DeskNote(watch.channel + " · 投稿を確認できません。", warning: true)
             Spacer()
-            Button("追跡を解除") { hub.track(watch, false) }.buttonStyle(.manta(.link))
+            Button("追跡を解除") { hub.track(watch, false) }.mantaButtonStyle(.manta(.link))
           }
         }
         Hairline()
@@ -126,7 +126,7 @@ struct InboxDetails: View {
         }
         if let url = item.url {
           Link(destination: url) { Label(connection.kind.rawValue + " で開く", systemImage: "arrow.up.right.square") }
-            .buttonStyle(.manta(.link))
+            .mantaButtonStyle(.manta(.link))
         }
         if !hasInspector {
           Hairline()
@@ -134,7 +134,7 @@ struct InboxDetails: View {
         }
       } else {
         DeskNote("現在の取得範囲にこの項目はありません。")
-        Button("戻る") { store.goBack() }.buttonStyle(.manta(.link))
+        Button("戻る") { store.goBack() }.mantaButtonStyle(.manta(.link))
       }
     }
   }
@@ -155,21 +155,21 @@ struct RelatedItems: View {
       case .event:
         DeskTitle("予定の準備", size: 18)
         Button("準備を予約…") { store.editSchedule(prompt: item.draftReference + " の資料を準備して") }
-          .buttonStyle(.manta(.secondary))
+          .mantaButtonStyle(.manta(.secondary))
         DeskNote("変更や出欠の回答はカレンダーで行います。")
       case .mention:
         let excluded = hub.preferences.dismissed.contains(item.id)
         DeskTitle("返信が必要か確認", size: 18)
         DeskNote("この投稿を候補から外しても、Slack の状態やその後のメンションは変わりません。")
         Button(excluded ? "候補に戻す" : "返信不要") { hub.dismiss(item, !excluded) }
-          .buttonStyle(.manta(.secondary))
+          .mantaButtonStyle(.manta(.secondary))
       case .sent:
         if let thread = item.thread {
           let tracked = hub.preferences.watching.contains(thread)
           DeskTitle(tracked ? "追跡中の投稿" : "返事を確認する", size: 18)
           DeskNote("新しい返信を「相手待ち」で確認します。相手への催促は送りません。")
           Button(tracked ? "追跡を解除" : "相手待ちに追加") { hub.track(thread, !tracked) }
-            .buttonStyle(.manta(.secondary))
+            .mantaButtonStyle(.manta(.secondary))
         }
       }
       Hairline()
@@ -177,7 +177,7 @@ struct RelatedItems: View {
       DeskNote("宛先と添える情報を選べます。下書きに加えた段階では送信しません。")
       Button { share = true } label: {
         Label("共有内容を選ぶ", systemImage: "bubble.left")
-      }.buttonStyle(.manta(.primary))
+      }.mantaButtonStyle(.manta(.primary))
       if let last = hub.snapshots[item.connectionID]?.checkedAt {
         DeskNote("前回の確認　" + last.workTimestamp)
       }
@@ -236,12 +236,12 @@ struct ShareReference: View {
         : "送信するとこの内容が宛先の会話に残り、表示したアカウントに送られます。")
       HStack {
         Spacer()
-        Button("キャンセル", role: .cancel) { dismiss() }.buttonStyle(.manta(.plain))
+        Button("キャンセル", role: .cancel) { dismiss() }.mantaButtonStyle(.manta(.plain))
         Button("下書きに追加") {
           store.appendDraft(reference, to: destination)
           dismiss()
           store.navigate(destination == store.mainBotID ? .chat : .conversation, botID: destination)
-        }.buttonStyle(.manta(.primary)).disabled(bot == nil)
+        }.mantaButtonStyle(.manta(.primary)).disabled(bot == nil)
       }
     }.padding(26).frame(width: 510).background(Color.mantaSurface)
   }

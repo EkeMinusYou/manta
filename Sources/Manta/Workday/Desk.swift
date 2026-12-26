@@ -14,7 +14,7 @@ struct DeskHeader: View {
     HStack(spacing: 10) {
       if !showSidebar {
         Button(action: restoreSidebar) { Image(systemName: "sidebar.left") }
-          .buttonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
+          .mantaButtonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
       }
       if !store.backStack.isEmpty { DeskBackButton() }
       if store.page == .chat, let bot = store.mainBot {
@@ -49,35 +49,35 @@ struct DeskHeader: View {
       }
     case .chat:
       Button { store.sheet = .search } label: { Image(systemName: "magnifyingglass") }
-        .buttonStyle(PanelButton()).help("履歴を検索（⌘F）").accessibilityLabel("履歴を検索")
+        .mantaButtonStyle(PanelButton()).help("履歴を検索（⌘F）").accessibilityLabel("履歴を検索")
         .keyboardShortcut("f").disabled(store.mainBot == nil)
       if let bot = store.mainBot { ChatMemoryButton(bot: bot).id(bot.id) }
       Button { adjustingWidth.toggle() } label: { Image(systemName: "arrow.left.and.right") }
-        .buttonStyle(PanelButton(selected: adjustingWidth)).help("読み幅を調整")
+        .mantaButtonStyle(PanelButton(selected: adjustingWidth)).help("読み幅を調整")
         .accessibilityLabel("読み幅を調整")
         .mantaPopover(isPresented: $adjustingWidth, arrowEdge: .bottom) { ReadingWidthPopover() }
       Button { agenda.toggle() } label: {
         Label(agenda ? "予定を隠す" : "予定と並べる", systemImage: "calendar")
-      }.buttonStyle(.manta(.link)).help(agenda ? "予定を隠す" : "予定と並べる")
+      }.mantaButtonStyle(.manta(.link)).help(agenda ? "予定を隠す" : "予定と並べる")
       link(.requests)
     case .requests:
       link(.schedules)
       Button { store.sheet = .work } label: { Label("新しい依頼", systemImage: "plus") }
-        .buttonStyle(.manta(.primary)).labelStyle(.titleAndIcon)
+        .mantaButtonStyle(.manta(.primary)).labelStyle(.titleAndIcon)
     case .schedules:
       link(.requests)
       Button { store.editSchedule() } label: { Label("予約を追加", systemImage: "plus") }
-        .buttonStyle(.manta(.primary)).labelStyle(.titleAndIcon)
+        .mantaButtonStyle(.manta(.primary)).labelStyle(.titleAndIcon)
     case .profile:
       link(.requests)
       link(.schedules)
       Button { store.openSettings() } label: { Image(systemName: "gearshape") }
-        .buttonStyle(PanelButton()).help("Bot の設定").accessibilityLabel("Bot の設定")
+        .mantaButtonStyle(PanelButton()).help("Bot の設定").accessibilityLabel("Bot の設定")
     case .request: link(.requests)
     case .schedule: link(.schedules)
     case .reviews, .replies, .waiting, .services:
       Button { hub.refresh() } label: { Label("再確認", systemImage: "arrow.clockwise") }
-        .buttonStyle(.manta(.link)).help("再確認").disabled(!hub.loading.isEmpty || hub.connections.isEmpty)
+        .mantaButtonStyle(.manta(.link)).help("再確認").disabled(!hub.loading.isEmpty || hub.connections.isEmpty)
       if store.page != .services { link(.services) }
     case .approvals: link(.requests)
     case .external, .conversation: EmptyView()
@@ -87,7 +87,7 @@ struct DeskHeader: View {
   private func link(_ page: DeskPage) -> some View {
     Button { store.navigate(page) } label: {
       Label(page.title, systemImage: page.symbol)
-    }.buttonStyle(.manta(.link)).fixedSize().help(page.title)
+    }.mantaButtonStyle(.manta(.link)).fixedSize().help(page.title)
   }
 }
 
@@ -100,7 +100,7 @@ private struct ChatMemoryButton: View {
     Button { showingMemory.toggle() } label: {
       Label("記憶", systemImage: "book")
     }
-    .buttonStyle(PanelButton(selected: showingMemory))
+    .mantaButtonStyle(PanelButton(selected: showingMemory))
     .help("\(bot.name) の人格と記憶")
     .mantaPopover(isPresented: $showingMemory, arrowEdge: .bottom) {
       MemoryPanel(bot: bot).frame(width: 360, height: 430).background(Color.mantaInspector)
@@ -118,7 +118,7 @@ struct DeskBackButton: View {
 
   var body: some View {
     Button { store.goBack() } label: { Image(systemName: "chevron.left") }
-      .buttonStyle(PanelButton()).accessibilityLabel("戻る")
+      .mantaButtonStyle(PanelButton()).accessibilityLabel("戻る")
       .help("戻る（⌘[）")
   }
 }
@@ -280,7 +280,7 @@ struct DeskRow: View {
       }
       .frame(minHeight: layout.compactHeight ? 52 : 60).padding(.vertical, layout.compactHeight ? 8 : 17).padding(.horizontal, 10)
     }
-    .buttonStyle(DeskRowStyle())
+    .mantaButtonStyle(DeskRowStyle())
     .overlay(alignment: .bottom) { Hairline().padding(.leading, 65) }
     .help(title + (caption.isEmpty ? "" : "\n" + caption))
   }

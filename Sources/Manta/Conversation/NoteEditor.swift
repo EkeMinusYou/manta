@@ -111,7 +111,7 @@ struct NoteEditor: View {
                 baseline = latest
                 if target.fullDocument { text = latest }
                 issue = nil
-              }.buttonStyle(.manta(.link))
+              }.mantaButtonStyle(.manta(.link))
             }
           }
         }
@@ -119,10 +119,10 @@ struct NoteEditor: View {
       Hairline()
       HStack(spacing: 12) {
         Spacer()
-        Button("キャンセル", role: .cancel) { dismiss() }.buttonStyle(.manta(.plain))
+        Button("キャンセル", role: .cancel) { dismiss() }.mantaButtonStyle(.manta(.plain))
           .keyboardShortcut(.cancelAction)
         Button("保存", action: save)
-          .buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s")
+          .mantaButtonStyle(.manta(.primary, width: 86)).keyboardShortcut("s")
           .disabled(!valid || validation != nil)
       }
     }.padding(26)

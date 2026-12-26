@@ -38,7 +38,7 @@ struct ResourceSettings: View {
             else { open(source.commonMCP, file: true) }
           } label: {
             Label(kind == .skills ? "フォルダを開く" : "設定ファイルを表示", systemImage: "folder")
-          }.buttonStyle(.manta(.link))
+          }.mantaButtonStyle(.manta(.link))
         }
         caption(kind == .skills
           ? "すべてのエージェントで使えます。チャットで / を入力して選びます。"
@@ -53,7 +53,7 @@ struct ResourceSettings: View {
             } label: {
               Label(expanded ? "折りたたむ" : "残りの \(count - 4) 件を表示",
                     systemImage: expanded ? "chevron.up" : "chevron.down")
-            }.buttonStyle(.manta(.link))
+            }.mantaButtonStyle(.manta(.link))
           }
         }
         if let notice { Text(notice).foregroundStyle(display.accent.ink) }
@@ -78,7 +78,7 @@ struct ResourceSettings: View {
           } else { caption("読み込み中…") }
         } else {
           caption("アカウントを追加すると、エージェントごとの設定が表示されます。")
-          Button("アカウント設定を開く") { store.settingsPage = .accounts }.buttonStyle(.manta(.link))
+          Button("アカウント設定を開く") { store.settingsPage = .accounts }.mantaButtonStyle(.manta(.link))
         }
       }
       .task(id: reload + revision) { await refreshCommon(source) }
@@ -141,7 +141,7 @@ struct ResourceSettings: View {
         HStack {
           Text("設定が見つからない MCP · " + String(id.split(separator: "#").last ?? ""))
           Spacer()
-          Button("登録解除") { setServer(id, false) }.buttonStyle(.manta(.link))
+          Button("登録解除") { setServer(id, false) }.mantaButtonStyle(.manta(.link))
         }
       }
     }
@@ -159,7 +159,7 @@ struct ResourceSettings: View {
           let exists = alreadyShared(.skill(skill))
           if !exists || skill.canMove {
             Button(exists ? "元を整理…" : "共通に追加…") { action = .skill(skill) }
-              .buttonStyle(.manta(.link)).fixedSize()
+              .mantaButtonStyle(.manta(.link)).fixedSize()
           }
         }
         reveal(skill.file)
@@ -192,7 +192,7 @@ struct ResourceSettings: View {
           let sameName = commonServers.first { $0.name == server.name }
           if sameName == nil || (sameName.map(server.matches) == true && server.canMove) {
             Button(sameName == nil ? "共通に追加…" : "元を整理…") { action = .server(server) }
-              .buttonStyle(.manta(.link)).fixedSize()
+              .mantaButtonStyle(.manta(.link)).fixedSize()
           }
         }
         reveal(server.file)
@@ -209,7 +209,7 @@ struct ResourceSettings: View {
   private func reveal(_ file: URL) -> some View {
     Button { NSWorkspace.shared.activateFileViewerSelecting([file]) } label: {
       Image(systemName: "folder")
-    }.buttonStyle(PanelButton()).help(file.path).accessibilityLabel("Finder に表示")
+    }.mantaButtonStyle(PanelButton()).help(file.path).accessibilityLabel("Finder に表示")
   }
 
   private func open(_ url: URL, file: Bool) {

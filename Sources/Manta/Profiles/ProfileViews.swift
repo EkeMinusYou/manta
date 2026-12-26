@@ -111,7 +111,7 @@ struct ProfileSwitcherPanel: View {
       }
       .padding(.horizontal, 12).frame(minHeight: 40)
     }
-    .buttonStyle(DeskRowStyle()).padding(.horizontal, 8)
+    .mantaButtonStyle(DeskRowStyle()).padding(.horizontal, 8)
   }
 }
 
@@ -170,7 +170,7 @@ struct ProfileForm: View {
               .frame(width: 40, height: 36)
               .background(selected ? display.accent.tint : Color.mantaSettings, in: RoundedRectangle(cornerRadius: 9))
           }
-          .buttonStyle(.plain)
+          .mantaButtonStyle(.plain)
           .accessibilityLabel(label).accessibilityAddTraits(selected ? .isSelected : [])
           .help(label)
         }
@@ -182,9 +182,9 @@ struct ProfileForm: View {
       HStack(spacing: 9) {
         Spacer()
         Button("キャンセル", role: .cancel) { dismiss() }
-          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button(profile == nil ? "追加して開く" : "保存", action: submit)
-          .buttonStyle(.manta(.primary, width: profile == nil ? 124 : 86))
+          .mantaButtonStyle(.manta(.primary, width: profile == nil ? 124 : 86))
           .keyboardShortcut(.defaultAction).disabled(cleanName.isEmpty || !changed)
       }.padding(.top, 27)
     }
@@ -235,7 +235,7 @@ struct ProfileSettingsPane: View {
           }
           Spacer(minLength: 8)
           Button("編集") { editingProfile = true }
-            .buttonStyle(.manta(.link)).accessibilityLabel("プロフィールを編集").fixedSize()
+            .mantaButtonStyle(.manta(.link)).accessibilityLabel("プロフィールを編集").fixedSize()
         }
         Hairline().padding(.vertical, 23)
         HStack(alignment: .top, spacing: 12) {
@@ -266,7 +266,7 @@ struct ProfileSettingsPane: View {
             Text(issue).font(display.ui(13)).foregroundStyle(Color.mantaWarning)
               .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            Button("再読み込み", action: loadKnowledge).buttonStyle(.manta(.link)).fixedSize()
+            Button("再読み込み", action: loadKnowledge).mantaButtonStyle(.manta(.link)).fixedSize()
           }.padding(.top, 12)
         }
         Hairline().padding(.vertical, 23)
@@ -279,7 +279,7 @@ struct ProfileSettingsPane: View {
           }
           Spacer(minLength: 0)
           Button("削除…", role: .destructive) { deleting = true }
-            .buttonStyle(.plain).font(display.ui(14, .semibold)).foregroundStyle(.red)
+            .mantaButtonStyle(.plain).font(display.ui(14, .semibold)).foregroundStyle(.red)
             .fixedSize().disabled(controller.replacement == nil && controller.profiles.count > 1)
             .accessibilityLabel("プロフィールを削除")
         }
@@ -336,7 +336,7 @@ struct ProfileSettingsPane: View {
       }
       Spacer(minLength: 0)
       Button("編集") { editingNote = EditingNote(note: note, baseline: text) }
-        .buttonStyle(.manta(.link)).accessibilityLabel(note.title + "を編集").fixedSize()
+        .mantaButtonStyle(.manta(.link)).accessibilityLabel(note.title + "を編集").fixedSize()
     }.padding(.vertical, 13)
   }
 
@@ -405,13 +405,13 @@ private struct SharedNoteEditor: View {
       }
       Hairline()
       HStack(spacing: 8) {
-        Button("再読み込み") { discard(.reload) }.buttonStyle(.manta(.link))
+        Button("再読み込み") { discard(.reload) }.mantaButtonStyle(.manta(.link))
         if issue != nil, changed { CopyButton(value: text) }
         Spacer(minLength: 0)
         Button("キャンセル", role: .cancel) { discard(.close) }
-          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+          .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button("保存", action: save)
-          .buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s")
+          .mantaButtonStyle(.manta(.primary, width: 86)).keyboardShortcut("s")
           .disabled(!changed || running)
       }
     }

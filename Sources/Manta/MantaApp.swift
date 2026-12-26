@@ -157,12 +157,18 @@ private struct ErrorAlert: ViewModifier {
 final class Delegate: NSObject, NSApplicationDelegate {
   private var profiles: ProfileController?
   private var timer: Timer?
-  private var zoomMonitor: Any?
+  private var inputMonitor: Any?
 
   func start(_ profiles: ProfileController) {
     guard timer == nil else { return }
     self.profiles = profiles
-    zoomMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    let inputEvents: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+    inputMonitor = NSEvent.addLocalMonitorForEvents(matching: inputEvents) { [weak self] event in
+      if event.type != .keyDown {
+        ButtonFocus.shared.pointerDown()
+        return event
+      }
+      ButtonFocus.shared.keyDown(event.keyCode, flags: event.modifierFlags)
       guard let store = self?.profiles?.active,
         let action = InterfaceZoom.shortcut(event.charactersIgnoringModifiers, flags: event.modifierFlags)
       else { return event }
@@ -177,7 +183,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func applicationWillTerminate(_ notification: Notification) {
-    if let zoomMonitor { NSEvent.removeMonitor(zoomMonitor) }
+    if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
     timer?.invalidate()
     profiles?.stop()
   }

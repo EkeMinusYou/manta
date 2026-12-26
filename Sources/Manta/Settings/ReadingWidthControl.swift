@@ -62,7 +62,7 @@ struct ReadingWidthControl: View {
         .font(.system(size: 13, weight: .medium))
         .frame(width: 30, height: 30).contentShape(Rectangle())
     }
-    .buttonStyle(.borderless)
+    .mantaButtonStyle(.borderless)
     .buttonRepeatBehavior(.enabled)
     .disabled(store.readingWidth == next)
     .help(title).accessibilityLabel(title)
@@ -81,7 +81,7 @@ struct ReadingWidthPopover: View {
         Spacer()
         ReadingWidthValue()
         Button { dismiss() } label: { Image(systemName: "xmark") }
-          .buttonStyle(PanelButton()).help("閉じる").accessibilityLabel("閉じる")
+          .mantaButtonStyle(PanelButton()).help("閉じる").accessibilityLabel("閉じる")
           .keyboardShortcut(.cancelAction)
       }
       ReadingWidthControl()
