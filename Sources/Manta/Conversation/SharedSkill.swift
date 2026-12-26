@@ -82,7 +82,7 @@ struct SharedSkill: Identifiable, Equatable, Sendable {
 extension SharedSkill {
   var canMove: Bool {
     guard let source else { return false }
-    return (try? source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+    return (try? FileManager.default.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType) == .typeDirectory
       && source.appendingPathComponent("SKILL.md").resolvingSymlinksInPath().deletingLastPathComponent().path
         == source.resolvingSymlinksInPath().path
   }
@@ -95,18 +95,25 @@ extension SharedSkill {
     else { throw MantaError("個別スキルの保存先を確認してください。") }
     let root = source.resolvingSymlinksInPath()
     let destination = shared.appendingPathComponent(name)
-    guard !fm.fileExists(atPath: destination.path),
-          !shared.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else {
-      throw MantaError("共通フォルダの保存先が重複しています。")
+    let target = destination.resolvingSymlinksInPath()
+    guard root.path != target.path, !target.path.hasPrefix(root.path + "/"),
+          !root.path.hasPrefix(target.path + "/"),
+          (try? destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
+    else { throw MantaError("共通フォルダの保存先が重複しています。") }
+    if fm.fileExists(atPath: destination.path) {
+      guard move && fm.contentsEqual(atPath: root.path, andPath: destination.path) else {
+        throw MantaError("共通に同名のスキルがあります。内容が異なる場合は移動できません。")
+      }
+    } else {
+      try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+      let stage = shared.appendingPathComponent(".import-" + UUID().uuidString)
+      defer { if fm.fileExists(atPath: stage.path) { try? fm.removeItem(at: stage) } }
+      try fm.copyItem(at: root, to: stage)
+      guard fm.contentsEqual(atPath: root.path, andPath: stage.path),
+            (try? stage.appendingPathComponent("SKILL.md").resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+      else { throw MantaError("スキルのコピーを検証できません。元のフォルダは変更していません。") }
+      try fm.moveItem(at: stage, to: destination)
     }
-    try fm.createDirectory(at: shared, withIntermediateDirectories: true)
-    let stage = shared.appendingPathComponent(".import-" + UUID().uuidString)
-    try fm.copyItem(at: root, to: stage)
-    defer { if fm.fileExists(atPath: stage.path) { try? fm.removeItem(at: stage) } }
-    guard fm.contentsEqual(atPath: root.path, andPath: stage.path),
-          (try? stage.appendingPathComponent("SKILL.md").resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-    else { throw MantaError("スキルのコピーを検証できません。元のフォルダは変更していません。") }
-    try fm.moveItem(at: stage, to: destination)
     if move {
       guard canMove, fm.contentsEqual(atPath: source.path, andPath: destination.path) else {
         throw MantaError("コピー後に内容が変わったため、元のスキルを残しました。")

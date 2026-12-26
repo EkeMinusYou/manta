@@ -173,6 +173,16 @@ extension Preview {
     store.settingsPage = .mcp
     try render(SettingsView(), store, "desk-mcp", 1160, 800)
     try render(SettingsView(), store, "desk-mcp-compact", 860, 600, dark: true)
+    let demoServer = MCPServer(name: "docs", file: sampleCatalog.roots[0].1, native: true,
+                              entry: ["url": "https://example.org/mcp"])
+    let demoSkill = SharedSkill(name: "review", summary: "", file: sampleCatalog.roots[0].0.appendingPathComponent("review/SKILL.md"),
+                               provider: .claude, source: sampleCatalog.roots[0].0.appendingPathComponent("review"))
+    for (name, item, move) in [("copy", ResourceAction.skill(demoSkill), false),
+                                ("move", .server(demoServer), true), ("enable", .enable(demoServer), false)] {
+      let sheet = ResourceTransferSheet(action: item, source: sampleCatalog, exists: false,
+                                        active: false, move: move) { _, _ in }
+      try render(sheet, store, "desk-" + name, 500, 580, dark: move)
+    }
     store.draft = ""
     try screen("profile", .profile, botID: mina.id)
     try screen("services", .services)

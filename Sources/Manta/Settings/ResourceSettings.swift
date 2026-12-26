@@ -16,10 +16,7 @@ struct ResourceSettings: View {
   @State private var skills: [SharedSkill] = []
   @State private var servers: [MCPServer] = []
   @State private var issues: [String] = []
-  @State private var sharing: SharedSkill?
-  @State private var copying: MCPServer?
-  @State private var enabling: MCPServer?
-  @State private var busy = false
+  @State private var action: ResourceAction?
   @State private var notice: String?
 
   private var account: Account? {
@@ -84,41 +81,30 @@ struct ResourceSettings: View {
           Button("アカウント設定を開く") { store.settingsPage = .accounts }.buttonStyle(.manta(.link))
         }
       }
-      .disabled(busy)
       .task(id: reload + revision) { await refreshCommon(source) }
       .task(id: (account?.id ?? "") + "/" + String(reload + revision)) {
         await refreshIndividual(source)
       }
-      .alert("共通スキルに追加しますか？", isPresented: presenting($sharing), presenting: sharing) { skill in
-        Button("元を残してコピー") { transfer(skill, source, move: false) }
-        if skill.canMove {
-          Button("共通に移動", role: .destructive) { transfer(skill, source, move: true) }
-        }
-        Button("キャンセル", role: .cancel) {}
-      } message: { skill in
-        Text("/" + skill.name + " のフォルダ全体を ~/.agents/skills/ にコピーします。すべてのプロフィールから参照できます。移動の場合は検証後に元をゴミ箱に移します。")
-      }
-      .alert("共通 MCP にコピーしますか？", isPresented: presenting($copying), presenting: copying) { server in
-        Button("元を残してコピー") { copyServer(server, source, switchToCommon: false) }
-        if !server.native && preferences.enabledServers.contains(server.id) {
-          Button("コピーして共通に切り替える") { copyServer(server, source, switchToCommon: true) }
-        }
-        Button("キャンセル", role: .cancel) {}
-      } message: { server in
-        Text(server.name + "\n" + server.detail + "\n全プロフィールで参照できます。引数や URL に認証情報がないことを確認してください。")
-      }
-      .alert("MCP を有効にしますか？", isPresented: presenting($enabling), presenting: enabling) { server in
-        Button("有効にする") { setServer(server.id, true) }
-        Button("キャンセル", role: .cancel) {}
-      } message: { server in
-        Text(server.name + "\n" + server.detail + "\n" + (server.file == source.commonMCP
-          ? "このプロフィールの全エージェントが次回から使用します。" : "選択したエージェントの次回の実行から使用します。"))
+      .mantaSheet(item: $action) { item in
+        ResourceTransferSheet(action: item, source: source, exists: alreadyShared(item),
+                              active: isActive(item)) { move, switchToCommon in
+          try await perform(item, source: source, move: move, switchToCommon: switchToCommon)
+        }.presentationSizing(.fitted)
       }
     }
   }
 
-  private func presenting<T>(_ item: Binding<T?>) -> Binding<Bool> {
-    Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+  private func isActive(_ item: ResourceAction) -> Bool {
+    guard case .server(let server) = item else { return false }
+    return preferences.enabledServers.contains(server.id)
+  }
+
+  private func alreadyShared(_ item: ResourceAction) -> Bool {
+    switch item {
+    case .skill(let skill): commonSkills.contains { $0.name == skill.name }
+    case .server(let server): commonServers.contains { $0.name == server.name }
+    case .enable: false
+    }
   }
 
   private func title(_ name: String) -> some View {
@@ -169,8 +155,12 @@ struct ResourceSettings: View {
           Text(verbatim: skill.summary).font(display.ui(12)).foregroundStyle(Color.mantaMuted).lineLimit(2)
         }
         Spacer(minLength: 0)
-        if !shared && !commonSkills.contains(where: { $0.name == skill.name }) {
-          Button("共通に追加…") { sharing = skill }.buttonStyle(.manta(.link)).fixedSize()
+        if !shared {
+          let exists = alreadyShared(.skill(skill))
+          if !exists || skill.canMove {
+            Button(exists ? "元を整理…" : "共通に追加…") { action = .skill(skill) }
+              .buttonStyle(.manta(.link)).fixedSize()
+          }
         }
         reveal(skill.file)
         Toggle("補完に表示", isOn: Binding(get: { !preferences.hiddenSkills.contains(skill.id) }, set: { on in
@@ -198,16 +188,18 @@ struct ResourceSettings: View {
                     server.url == nil ? "ローカル" : "HTTPS")
         }
         Spacer(minLength: 0)
-        if !shared && !server.unsupported && !commonServers.contains(where: {
-          $0.name == server.name
-        }) {
-          Button("共通に追加…") { copying = server }.buttonStyle(.manta(.link)).fixedSize()
+        if !shared && !server.unsupported {
+          let sameName = commonServers.first { $0.name == server.name }
+          if sameName == nil || (sameName.map(server.matches) == true && server.canMove) {
+            Button(sameName == nil ? "共通に追加…" : "元を整理…") { action = .server(server) }
+              .buttonStyle(.manta(.link)).fixedSize()
+          }
         }
         reveal(server.file)
         if server.native { caption("CLI 管理") }
         else {
           Toggle("MCP を有効化", isOn: Binding(get: { enabled }, set: { value in
-            if value { enabling = server } else { setServer(server.id, false) }
+            if value { action = .enable(server) } else { setServer(server.id, false) }
           })).toggleStyle(MantaSwitch(showsLabel: false)).disabled(!enabled && (server.unsupported || conflict || (!shared && native)))
         }
       }
@@ -232,36 +224,44 @@ struct ResourceSettings: View {
     } catch { issues = [error.localizedDescription] }
   }
 
-  private func copyServer(_ server: MCPServer, _ source: AgentResources, switchToCommon: Bool) {
-    do {
-      try server.share(to: source.commonMCP)
-      if switchToCommon {
-        store.updateResources {
+  private func perform(_ item: ResourceAction, source: AgentResources, move: Bool,
+                       switchToCommon: Bool) async throws {
+    defer { revision += 1 }
+    notice = nil
+    switch item {
+    case .enable(let server):
+      try savePreferences { $0.enabledServers.insert(server.id) }
+    case .skill(let skill):
+      try await Task.detached { try skill.share(in: source.shared, move: move) }.value
+      notice = "/" + skill.name + (move ? " を共通に移動しました。" : " を共通にコピーしました。")
+    case .server(let server):
+      let codex = server.file.pathExtension == "toml" ? store.executable(.codex) : nil
+      let enabled = preferences.enabledServers.contains(server.id)
+      try await Task.detached {
+        if move { try server.move(to: source.commonMCP, codex: codex) }
+        else { try server.share(to: source.commonMCP) }
+      }.value
+      if enabled && (move || switchToCommon) {
+        try savePreferences {
           $0.enabledServers.remove(server.id)
           $0.enabledServers.insert(source.commonMCP.path + "#" + server.name)
         }
       }
-      notice = switchToCommon ? "共通設定に切り替えました。元の設定は残ります。"
-        : "共通に追加しました。利用するプロフィールで有効にしてください。"
-      revision += 1
-    } catch { issues = [error.localizedDescription] }
+      notice = server.name + (move ? " を共通に移動しました。" : " を共通にコピーしました。")
+    }
+  }
+
+  private func savePreferences(_ change: (inout ResourcePreferences) -> Void) throws {
+    var updated = store.library
+    var settings = preferences
+    change(&settings)
+    updated.resources = settings
+    guard store.saveSettings(updated) else { throw MantaError("接続の有効状態を保存できませんでした。") }
   }
 
   private func setServer(_ id: String, _ on: Bool) {
     store.updateResources {
       if on { $0.enabledServers.insert(id) } else { $0.enabledServers.remove(id) }
-    }
-  }
-
-  private func transfer(_ skill: SharedSkill, _ source: AgentResources, move: Bool) {
-    busy = true
-    Task {
-      defer { busy = false }
-      do {
-        try await Task.detached { try skill.share(in: source.shared, move: move) }.value
-        notice = "共通に /" + skill.name + " を追加しました。"
-        revision += 1
-      } catch { issues = [error.localizedDescription] }
     }
   }
 
