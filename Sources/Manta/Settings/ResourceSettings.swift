@@ -3,7 +3,15 @@ import SwiftUI
 struct ResourceSettings: View {
   @EnvironmentObject private var store: Store
   @Environment(\.display) private var display
-  @State private var selected = ""
+  enum Kind { case skills, mcp }
+  let kind: Kind
+  @Binding var selected: String
+  let reload: Int
+  @State private var expanded = false
+  @State private var loadedAccount: String?
+  @State private var commonSkills: [SharedSkill] = []
+  @State private var commonServers: [MCPServer] = []
+  @State private var commonIssue: String?
   @State private var revision = 0
   @State private var skills: [SharedSkill] = []
   @State private var servers: [MCPServer] = []
@@ -26,33 +34,61 @@ struct ResourceSettings: View {
     if let source {
       VStack(alignment: .leading, spacing: 14) {
         HStack {
-          if let account {
-            ChoiceMenu(label: "アカウント", selection: Binding(get: { account.id }, set: { selected = $0 }),
-                       options: store.accounts.map { .init($0.id, $0.label) }, symbol: "cpu")
-              .frame(maxWidth: 320)
-          }
+          title("共通")
           Spacer()
-          Button("再読み込み") { revision += 1 }.buttonStyle(.manta(.link))
+          Button {
+            if kind == .skills { open(source.shared, file: false) }
+            else { open(source.commonMCP, file: true) }
+          } label: {
+            Label(kind == .skills ? "フォルダを開く" : "設定ファイルを表示", systemImage: "folder")
+          }.buttonStyle(.manta(.link))
         }
-        caption("スキルはチャットで / を入力して選べます。MCP は依頼に応じてエージェントが使います。")
-        if let notice { Text(notice).foregroundStyle(display.accent.ink) }
-        ForEach(issues, id: \.self) { Text($0).foregroundStyle(Color.mantaWarning) }
-        group(shared: true, source: source)
-        if let account {
-          Hairline().padding(.vertical, 6)
-          group(shared: false, source: source)
-          caption("「CLI 管理」の接続は " + account.provider.title + " の設定で変更できます。スキルのスイッチは Manta の候補と送信内容に適用されます。")
-        }
-        ForEach(missing(source), id: \.self) { id in
-          HStack {
-            Text("設定が見つからない MCP · " + String(id.split(separator: "#").last ?? ""))
-            Spacer()
-            Button("登録解除") { setServer(id, false) }.buttonStyle(.manta(.link))
+        caption(kind == .skills
+          ? "すべてのエージェントで使えます。チャットで / を入力して選びます。"
+          : "このプロフィールのすべてのエージェントで使う接続です。")
+        if let commonIssue { Text(commonIssue).foregroundStyle(Color.mantaWarning) }
+        else {
+          let count = kind == .skills ? commonSkills.count : commonServers.count
+          rows(shared: true, source: source)
+          if count > 4 {
+            Button {
+              expanded.toggle()
+            } label: {
+              Label(expanded ? "折りたたむ" : "残りの \(count - 4) 件を表示",
+                    systemImage: expanded ? "chevron.up" : "chevron.down")
+            }.buttonStyle(.manta(.link))
           }
+        }
+        if let notice { Text(notice).foregroundStyle(display.accent.ink) }
+        Hairline().padding(.vertical, 12)
+        HStack {
+          title("エージェント別")
+          Spacer(minLength: 12)
+          if let account {
+            ChoiceMenu(label: "個別設定を表示するアカウント",
+                       selection: Binding(get: { account.id }, set: { selected = $0; notice = nil }),
+                       options: store.accounts.map { .init($0.id, $0.label) }, symbol: "cpu")
+              .frame(maxWidth: 290)
+          }
+        }
+        if let account {
+          if loadedAccount == account.id {
+            ForEach(issues, id: \.self) { Text($0).foregroundStyle(Color.mantaWarning) }
+            rows(shared: false, source: source)
+            if kind == .mcp && servers.contains(where: \.native) {
+              caption("「CLI 管理」の接続は " + account.provider.title + " の設定で変更できます。")
+            }
+          } else { caption("読み込み中…") }
+        } else {
+          caption("アカウントを追加すると、エージェントごとの設定が表示されます。")
+          Button("アカウント設定を開く") { store.settingsPage = .accounts }.buttonStyle(.manta(.link))
         }
       }
       .disabled(busy)
-      .task(id: (account?.id ?? "") + "/" + String(revision)) { await refresh(source) }
+      .task(id: reload + revision) { await refreshCommon(source) }
+      .task(id: (account?.id ?? "") + "/" + String(reload + revision)) {
+        await refreshIndividual(source)
+      }
       .alert("共通スキルに追加しますか？", isPresented: presenting($sharing), presenting: sharing) { skill in
         Button("元を残してコピー") { transfer(skill, source, move: false) }
         if skill.canMove {
@@ -85,10 +121,15 @@ struct ResourceSettings: View {
     Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
   }
 
-  private func missing(_ source: AgentResources) -> [String] {
-    let paths = source.mcpFiles.map { $0.0 }
+  private func title(_ name: String) -> some View {
+    Text(name).font(display.ui(17, .bold)).fixedSize().accessibilityAddTraits(.isHeader)
+  }
+
+  private func missing(_ source: AgentResources, shared: Bool) -> [String] {
+    let paths = source.mcpFiles.map { $0.0 }.filter { ($0 == source.commonMCP) == shared }
+    let present = shared ? commonServers : servers
     return preferences.enabledServers.filter { id in
-      paths.contains { id.hasPrefix($0.path + "#") } && !servers.contains { $0.id == id }
+      paths.contains { id.hasPrefix($0.path + "#") } && !present.contains { $0.id == id }
     }.sorted()
   }
 
@@ -97,19 +138,30 @@ struct ResourceSettings: View {
       .fixedSize(horizontal: false, vertical: true)
   }
 
-  @ViewBuilder private func group(shared: Bool, source: AgentResources) -> some View {
-    let list = skills.filter { ($0.provider == nil) == shared }
-    let connections = servers.filter { ($0.file == source.commonMCP) == shared }
-    HStack {
-      Text(shared ? "共通" : (account?.provider.title ?? "") + " 固有").font(display.ui(17, .bold))
-      Spacer()
-      if shared {
-        Button("スキルフォルダ") { open(source.shared, file: false) }.buttonStyle(.manta(.link))
-        Button("MCP 設定") { open(source.commonMCP, file: true) }.buttonStyle(.manta(.link))
+  @ViewBuilder private func rows(shared: Bool, source: AgentResources) -> some View {
+    let limit = shared && !expanded ? 4 : Int.max
+    if kind == .skills {
+      let list = (shared ? commonSkills : skills).prefix(limit)
+      if list.isEmpty { caption(shared ? "共通のスキルはありません。" : "このアカウント固有のスキルはありません。") }
+      skillRows(list, shared: shared)
+    } else {
+      let connections = (shared ? commonServers : servers).prefix(limit)
+      let absent = missing(source, shared: shared)
+      if connections.isEmpty && absent.isEmpty && (shared || issues.isEmpty) {
+        caption(shared ? "共通の MCP サーバーはありません。" : "このアカウント固有の MCP サーバーはありません。")
       }
-    }.padding(.top, 8)
-    if shared { caption("共通 MCP の有効化はこのプロフィール全体に適用されます。") }
-    if list.isEmpty && connections.isEmpty { caption("スキルと MCP はまだありません。") }
+      serverRows(connections, shared: shared, source: source)
+      ForEach(absent, id: \.self) { id in
+        HStack {
+          Text("設定が見つからない MCP · " + String(id.split(separator: "#").last ?? ""))
+          Spacer()
+          Button("登録解除") { setServer(id, false) }.buttonStyle(.manta(.link))
+        }
+      }
+    }
+  }
+
+  private func skillRows(_ list: ArraySlice<SharedSkill>, shared: Bool) -> some View {
     ForEach(list) { skill in
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 4) {
@@ -117,7 +169,7 @@ struct ResourceSettings: View {
           Text(verbatim: skill.summary).font(display.ui(12)).foregroundStyle(Color.mantaMuted).lineLimit(2)
         }
         Spacer(minLength: 0)
-        if !shared && !skills.contains(where: { $0.provider == nil && $0.name == skill.name }) {
+        if !shared && !commonSkills.contains(where: { $0.name == skill.name }) {
           Button("共通に追加…") { sharing = skill }.buttonStyle(.manta(.link)).fixedSize()
         }
         reveal(skill.file)
@@ -128,20 +180,26 @@ struct ResourceSettings: View {
         })).toggleStyle(MantaSwitch(showsLabel: false))
       }
     }
+  }
+
+  private func serverRows(_ connections: ArraySlice<MCPServer>, shared: Bool, source: AgentResources) -> some View {
     ForEach(connections) { server in
       let enabled = preferences.enabledServers.contains(server.id)
-      let native = servers.contains { $0.native && $0.name == server.name }
-      let conflict = servers.contains { $0.name == server.name && $0.id != server.id &&
-        preferences.enabledServers.contains($0.id) }
+      let native = !shared && servers.contains { $0.native && $0.name == server.name }
+      let conflict = shared
+        ? preferences.enabledServers.contains { $0 != server.id && $0.hasSuffix("#" + server.name) }
+        : (commonServers + servers).contains {
+          $0.name == server.name && $0.id != server.id && preferences.enabledServers.contains($0.id)
+        }
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 4) {
           Label(server.name, systemImage: "cable.connector").font(display.ui(14, .semibold))
-          caption(server.unsupported ? "MCP · 個別設定が必要" : native && !server.native ? "MCP · CLI の同名設定を優先" : conflict ? "MCP · 同名の接続あり" :
-                    server.url == nil ? "MCP · ローカル" : "MCP · HTTPS")
+          caption(server.unsupported ? "個別設定が必要" : native && !server.native ? "CLI の同名設定を優先" : conflict ? "同名の接続あり" :
+                    server.url == nil ? "ローカル" : "HTTPS")
         }
         Spacer(minLength: 0)
-        if !shared && !server.unsupported && !servers.contains(where: {
-          $0.file == source.commonMCP && $0.name == server.name
+        if !shared && !server.unsupported && !commonServers.contains(where: {
+          $0.name == server.name
         }) {
           Button("共通に追加…") { copying = server }.buttonStyle(.manta(.link)).fixedSize()
         }
@@ -207,19 +265,42 @@ struct ResourceSettings: View {
     }
   }
 
-  private func refresh(_ source: AgentResources) async {
-    skills = []
-    servers = []
+  private func refreshCommon(_ source: AgentResources) async {
+    commonIssue = nil
+    if kind == .skills {
+      let list = await Task.detached { SharedSkill.discover(in: source.shared) }.value
+      if !Task.isCancelled { commonSkills = list }
+    } else {
+      do {
+        let list = try await Task.detached {
+          try MCPServer.read(source.commonMCP, native: false, codex: nil)
+        }.value
+        if !Task.isCancelled { commonServers = list }
+      } catch {
+        commonIssue = "共通 MCP の設定を読み込めません。\n" + source.commonMCP.path
+      }
+    }
+  }
+
+  private func refreshIndividual(_ source: AgentResources) async {
+    guard let account = source.account else { return }
+    loadedAccount = nil
     issues = []
-    let binary = account?.provider == .codex ? store.executable(.codex) : nil
-    let result = await Task.detached {
-      var issues = [String]()
-      let servers = source.servers(codex: binary, problems: &issues)
-      return (source.skills(), servers, issues)
-    }.value
-    guard !Task.isCancelled else { return }
-    skills = result.0
-    servers = result.1
-    issues = result.2
+    if kind == .skills {
+      let list = await Task.detached { source.skills().filter { $0.provider != nil } }.value
+      guard !Task.isCancelled else { return }
+      skills = list
+    } else {
+      let binary = account.provider == .codex ? store.executable(.codex) : nil
+      let result = await Task.detached {
+        var problems = [String]()
+        let servers = source.servers(codex: binary, problems: &problems, includeCommon: false)
+        return (servers, problems)
+      }.value
+      guard !Task.isCancelled else { return }
+      servers = result.0
+      issues = result.1
+    }
+    loadedAccount = account.id
   }
 }

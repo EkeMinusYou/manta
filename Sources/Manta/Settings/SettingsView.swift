@@ -6,7 +6,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   case profiles = "プロフィール"
   case appearance = "外観"
   case accounts = "アカウント"
-  case resources = "スキルと MCP"
+  case skills = "スキル"
+  case mcp = "MCP"
   case projects = "プロジェクト"
   case cleanup = "作業領域の整理"
 
@@ -18,7 +19,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .profiles: "person.crop.circle"
     case .appearance: "paintpalette"
     case .accounts: "key"
-    case .resources: "puzzlepiece.extension"
+    case .skills: "puzzlepiece.extension"
+    case .mcp: "cable.connector"
     case .projects: "folder"
     case .cleanup: "internaldrive"
     }
@@ -38,6 +40,8 @@ struct SettingsView: View {
   @State private var draft: Bot?
   @State private var addedProjects: [Project] = []
   @State private var destination: Destination?
+  @State private var resourceRevision = 0
+  @State private var resourceAccount = ""
   @State private var resetting = false
 
   private enum Destination {
@@ -143,41 +147,43 @@ struct SettingsView: View {
       .help("Manta に戻る（Esc）")
       .padding(.top, 38).padding(.bottom, 16)
       Hairline().padding(.horizontal, 8)
-      Text(store.profiles == nil ? "共通設定" : "このプロフィールの設定")
-        .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
-        .accessibilityAddTraits(.isHeader)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 12).padding(.top, 21).padding(.bottom, 10)
-      VStack(spacing: 4) {
-        ForEach(SettingsPage.allCases.filter {
-          $0 != .bot && ($0 != .profiles || store.profiles != nil)
-        }) { entry in
-          Button {
-            store.settingsPage = entry
-          } label: {
-            HStack(spacing: 12) {
-              Image(systemName: entry.icon).frame(width: 18)
-              Text(entry.rawValue).lineLimit(1)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .buttonStyle(SettingsNavButton(selected: page == entry))
-          .accessibilityAddTraits(page == entry ? .isSelected : [])
-        }
-      }
-      Hairline().padding(.horizontal, 8).padding(.top, 18).padding(.bottom, 14)
-      HStack {
-        Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
-          .accessibilityAddTraits(.isHeader)
-        Spacer()
-        Button {
-          navigate(.newBot)
-        } label: {
-          Image(systemName: "plus")
-        }
-        .buttonStyle(PanelButton()).accessibilityLabel("新しい Bot")
-        .help("新しい Bot（⌘N）").keyboardShortcut("n")
-      }.padding(.leading, 12).padding(.trailing, 5)
       ScrollView {
+        VStack(spacing: 0) {
+          Text(store.profiles == nil ? "共通設定" : "このプロフィールの設定")
+            .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+            .accessibilityAddTraits(.isHeader)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 12).padding(.top, 21).padding(.bottom, 10)
+          VStack(spacing: 4) {
+            ForEach(SettingsPage.allCases.filter {
+              $0 != .bot && ($0 != .profiles || store.profiles != nil)
+            }) { entry in
+              Button {
+                store.settingsPage = entry
+              } label: {
+                HStack(spacing: 12) {
+                  Image(systemName: entry.icon).frame(width: 18)
+                  Text(entry.rawValue).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+              }
+              .buttonStyle(SettingsNavButton(selected: page == entry))
+              .accessibilityAddTraits(page == entry ? .isSelected : [])
+            }
+          }
+          Hairline().padding(.horizontal, 8).padding(.top, 18).padding(.bottom, 14)
+          HStack {
+            Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+              .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button {
+              navigate(.newBot)
+            } label: {
+              Image(systemName: "plus")
+            }
+            .buttonStyle(PanelButton()).accessibilityLabel("新しい Bot")
+            .help("新しい Bot（⌘N）").keyboardShortcut("n")
+          }.padding(.leading, 12).padding(.trailing, 5)
+        }
         LazyVStack(spacing: 4) {
           ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
             botRow(bot, index: index)
@@ -228,6 +234,11 @@ struct SettingsView: View {
         Text(page == .bot ? "Bot の設定" : page.rawValue)
           .font(display.ui(23, .bold)).accessibilityAddTraits(.isHeader)
         Spacer(minLength: 0)
+        if page == .skills || page == .mcp {
+          Button { resourceRevision += 1 } label: {
+            Label("再読み込み", systemImage: "arrow.clockwise")
+          }.buttonStyle(.manta(.link))
+        }
         if page == .appearance {
           Button {
             resetting = true
@@ -260,7 +271,9 @@ struct SettingsView: View {
           Button("新しい Bot を作成…") { navigate(.newBot) }
             .buttonStyle(.manta(.primary)).padding(.top, 16)
         }
-      case .resources: ResourceSettings()
+      case .skills, .mcp:
+        ResourceSettings(kind: page == .skills ? .skills : .mcp, selected: $resourceAccount,
+                         reload: resourceRevision)
       case .profiles:
         if let controller = store.profiles, let profileID = store.profileID {
           ProfileSettingsPane(controller: controller, profileID: profileID)

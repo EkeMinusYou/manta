@@ -165,9 +165,14 @@ extension Preview {
     store.draft = "/re"
     try render(ContentView(), store, "desk-skills-wide", 1280, 820)
     try render(ContentView(), store, "desk-skills-compact", 860, 600, dark: true)
-    store.settingsPage = .resources
+    try #"{"mcpServers":{"docs":{"url":"https://example.org/mcp"}}}"#
+      .write(to: sampleCatalog.roots[0].1, atomically: true, encoding: .utf8)
+    store.settingsPage = .skills
     try render(SettingsView(), store, "desk-tools", 1160, 800)
     try render(SettingsView(), store, "desk-tools-compact", 860, 600, dark: true)
+    store.settingsPage = .mcp
+    try render(SettingsView(), store, "desk-mcp", 1160, 800)
+    try render(SettingsView(), store, "desk-mcp-compact", 860, 600, dark: true)
     store.draft = ""
     try screen("profile", .profile, botID: mina.id)
     try screen("services", .services)

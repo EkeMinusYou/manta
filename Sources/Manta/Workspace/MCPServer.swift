@@ -102,9 +102,9 @@ struct MCPServer: Identifiable, Sendable {
 }
 
 extension AgentResources {
-  func servers(codex: URL?, problems: inout [String]) -> [MCPServer] {
+  func servers(codex: URL?, problems: inout [String], includeCommon: Bool = true) -> [MCPServer] {
     var result = [MCPServer]()
-    for (file, native) in mcpFiles {
+    for (file, native) in mcpFiles where includeCommon || file != commonMCP {
       do { result += try MCPServer.read(file, native: native, codex: codex) }
       catch { problems.append("読み込めませんでした。\n" + file.path) }
     }
@@ -121,7 +121,7 @@ extension AgentResources {
     let nativeNames = Set(available.filter(\.native).map(\.name))
     let allNames = selected.map(\.name)
     guard problems.isEmpty, selected.count == ids.count, Set(allNames).count == allNames.count else {
-      throw MantaError("MCP の設定が変更されたか、名前が重複しています。「スキルと MCP」で確認してください。")
+      throw MantaError("MCP の設定が変更されたか、名前が重複しています。「設定」→「MCP」で確認してください。")
     }
     return selected.filter { !nativeNames.contains($0.name) }
   }
