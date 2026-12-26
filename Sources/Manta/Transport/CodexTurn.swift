@@ -15,13 +15,22 @@ final class CodexTurn {
         self.emit = emit
     }
 
-    func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = []) throws {
+    func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = [], servers: [MCPServer] = []) throws {
         try CodexAuthentication.initialize(wire, authentication: authentication)
         let sandbox = choice.mode.isEmpty ? "workspace-write" : choice.mode
         var params: WireObject = [
             "cwd": cwd.path, "sandbox": sandbox, "approvalPolicy": sandbox == "danger-full-access" ? "never" : "on-request"
         ]
         if !choice.model.isEmpty { params["model"] = choice.model }
+        if !servers.isEmpty {
+            var definitions = WireObject()
+            for server in servers {
+                var entry = server.definition
+                entry["type"] = nil
+                definitions[server.name] = entry
+            }
+            params["config"] = ["mcp_servers": definitions]
+        }
         let opened: WireObject
         if let session {
             params["threadId"] = session

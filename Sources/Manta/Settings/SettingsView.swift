@@ -6,6 +6,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   case profiles = "プロフィール"
   case appearance = "外観"
   case accounts = "アカウント"
+  case resources = "スキルと MCP"
   case projects = "プロジェクト"
   case cleanup = "作業領域の整理"
 
@@ -17,6 +18,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .profiles: "person.crop.circle"
     case .appearance: "paintpalette"
     case .accounts: "key"
+    case .resources: "puzzlepiece.extension"
     case .projects: "folder"
     case .cleanup: "internaldrive"
     }
@@ -258,6 +260,7 @@ struct SettingsView: View {
           Button("新しい Bot を作成…") { navigate(.newBot) }
             .buttonStyle(.manta(.primary)).padding(.top, 16)
         }
+      case .resources: ResourceSettings()
       case .profiles:
         if let controller = store.profiles, let profileID = store.profileID {
           ProfileSettingsPane(controller: controller, profileID: profileID)

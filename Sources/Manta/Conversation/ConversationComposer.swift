@@ -5,7 +5,33 @@ struct ConversationComposer: View {
   @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
   @State private var focused = false
+  @State private var suggestions: [SharedSkill] = []
+  @State private var skillIndex = 0
+  @State private var dismissedSkills = false
   let bot: Bot
+
+  private var matches: [SharedSkill] {
+    dismissedSkills ? [] : SharedSkill.matches(store.draft, in: suggestions)
+  }
+
+  private func complete(_ skill: SharedSkill) {
+    guard bot.id == store.selected else { return }
+    store.draft = "/" + skill.command + " "
+    focused = true
+  }
+
+  private func skillKey(_ code: UInt16) -> Bool {
+    let options = matches
+    guard !options.isEmpty else { return false }
+    switch code {
+    case 125: skillIndex = (skillIndex + 1) % options.count
+    case 126: skillIndex = (skillIndex + options.count - 1) % options.count
+    case 48, 36, 76: complete(options[min(skillIndex, options.count - 1)])
+    case 53: dismissedSkills = true
+    default: return false
+    }
+    return true
+  }
 
   private var account: Account? {
     store.accounts.first { $0.id == bot.main.accountID && bot.allowed.contains($0.id) }
@@ -63,6 +89,10 @@ struct ConversationComposer: View {
         }
       }
       ChatAttachments()
+      if !matches.isEmpty {
+        SkillSuggestions(options: matches, index: skillIndex, select: complete)
+        Hairline()
+      }
       HStack(alignment: .bottom, spacing: 12) {
         AttachImageButton()
         ConversationInput(
@@ -70,7 +100,7 @@ struct ConversationComposer: View {
             get: { store.draft },
             set: { if store.selected == bot.id { store.draft = $0 } }),
           focused: $focused, hint: hint, lineLimit: store.focusedApproval == nil ? 5 : 2,
-          send: send,
+          send: send, skillKey: skillKey,
           pasteImages: { store.selected == bot.id && store.pasteImages($0) }
         )
         .overlay(alignment: .leading) {
@@ -81,8 +111,22 @@ struct ConversationComposer: View {
         }
         .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
         .id(bot.id)
-        .onAppear { focused = store.draft.isEmpty }
-        .onChange(of: bot.id) { focused = store.draft.isEmpty }
+        .onAppear { focused = !store.showsSettings }
+        .onChange(of: store.composerFocusRequest) { focused = true }
+        .onChange(of: store.showsSettings) { focused = !store.showsSettings }
+        .task(id: store.draft.hasPrefix("/") && !store.showsSettings ? bot.main.accountID : nil) {
+          suggestions = []
+          guard !store.showsSettings, store.draft.hasPrefix("/"), let resources = store.resources(for: account) else { return }
+          let hidden = store.library.resources?.hiddenSkills ?? []
+          let skills = await Task.detached { resources.skills().filter { !hidden.contains($0.id) } }.value
+          if !Task.isCancelled { suggestions = skills }
+        }
+        .onChange(of: store.draft) { skillIndex = 0; dismissedSkills = false }
+        .onChange(of: bot.id) {
+          focused = !store.showsSettings
+          skillIndex = 0
+          dismissedSkills = false
+        }
         .onChange(of: store.reply) { if store.reply != nil { focused = true } }
         if store.busy {
           Button { store.stop() } label: {
@@ -119,5 +163,45 @@ struct ConversationComposer: View {
     .padding(.top, compact ? 12 : 18)
     .padding(.bottom, compact ? 10 : store.focusedApproval == nil ? 12 : 18)
     .frame(maxWidth: layout.columnWidth)
+  }
+}
+
+private struct SkillSuggestions: View {
+  @Environment(\.display) private var display
+  let options: [SharedSkill]
+  let index: Int
+  let select: (SharedSkill) -> Void
+
+  var body: some View {
+    let current = min(index, options.count - 1)
+    VStack(spacing: 3) {
+      HStack {
+        Text("スキル  \(current + 1) / \(options.count)")
+        Spacer()
+        Text("↑↓ 選択　Tab 補完　Esc 閉じる").lineLimit(1)
+      }.font(display.ui(12, .medium)).foregroundStyle(Color.mantaMuted).padding(.bottom, 4)
+      ScrollViewReader { reader in
+        ScrollView {
+          VStack(spacing: 0) {
+            ForEach(options) { skill in
+              Button { select(skill) } label: {
+                HStack(spacing: 16) {
+                  Text("/" + skill.command).font(display.ui(14, .semibold)).foregroundStyle(display.accent.ink)
+                    .frame(width: 148, alignment: .leading)
+                  Text(skill.provider?.title ?? "共通").font(display.ui(11, .medium))
+                    .foregroundStyle(Color.mantaMuted).fixedSize()
+                  Text(verbatim: skill.summary).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+                  Spacer(minLength: 0)
+                }.lineLimit(1).padding(.horizontal, 10).frame(height: 34).contentShape(Rectangle())
+                  .background(display.accent.ink.opacity(skill == options[current] ? 0.12 : 0),
+                              in: RoundedRectangle(cornerRadius: 8))
+              }.buttonStyle(.plain).id(skill.id).help(skill.summary)
+            }
+          }
+        }
+        .frame(height: CGFloat(min(4, options.count)) * 34)
+        .onChange(of: options[current].id) { reader.scrollTo(options[current].id) }
+      }
+    }
   }
 }

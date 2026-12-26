@@ -83,7 +83,7 @@ final class AgentRun: @unchecked Sendable {
     }
 
     func run(account: Account, home: URL, cwd: URL, choice: Choice, session: String?, prompt: String, executable: URL? = nil,
-             images: [URL] = [],
+             images: [URL] = [], servers: [MCPServer] = [],
              event: @escaping (AgentEvent) -> Void) throws {
         guard account.name.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil,
               choice.accountID == account.id else {
@@ -124,6 +124,10 @@ final class AgentRun: @unchecked Sendable {
             else { arguments += ["--permission-mode", choice.mode] }
             if !choice.model.isEmpty { arguments += ["--model", choice.model] }
             if let session { arguments += ["--resume", session] }
+            if !servers.isEmpty {
+                let definitions = Dictionary(uniqueKeysWithValues: servers.map { ($0.name, $0.definition) })
+                arguments += ["--mcp-config", try wireString(["mcpServers": definitions])]
+            }
         case .agy:
             arguments = ["acp"]
             if account.link != nil {
@@ -171,12 +175,12 @@ final class AgentRun: @unchecked Sendable {
             case .codex:
                 let authentication = account.link.map { CodexAuthentication(source: $0.codexTokens) }
                 try CodexTurn(wire: connection, authentication: authentication, emit: event)
-                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages)
+                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages, servers: servers)
             case .claude:
                 try ClaudeTurn(wire: connection, emit: event).run(prompt: prompt, images: promptImages)
             case .agy, .go:
                 try ACPTurn(wire: connection, emit: event, provider: account.provider)
-                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages, link: account.link)
+                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages, link: account.link, servers: servers)
             }
         } catch {
             if state.withLock({ cancellationRequested }) { throw CancellationError() }

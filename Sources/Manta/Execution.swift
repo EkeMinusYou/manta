@@ -178,6 +178,7 @@ extension Store {
     do {
       _ = try library.account(job.choice, for: job.botID, home: home)
       var turn = Turn(botID: job.botID, jobID: job.id, scheduled: scheduled, session: job.session, choice: job.choice)
+      turn.request = next ?? job.prompt
       // Only the confirmed initial task has a reply address in personal chat.
       if next == nil && job.previousJobID == nil && index(job) == nil { turn.replyToChat = job.chatOrigin }
       if let i = index(job) {
@@ -271,12 +272,17 @@ extension Store {
     let key = turn.executionKey
     turns[key] = turn
     let root = home
+    let resources = resources(for: target.account)
+    let preferences = library.resources ?? ResourcePreferences()
     DispatchQueue.global(qos: .userInitiated).async {
       var failure: String?
       do {
+        let skills = resources?.skills().filter { !preferences.hiddenSkills.contains($0.id) } ?? []
+        let input = try SharedSkill.augment(prompt, request: turn.request, skills: skills)
+        let servers = try resources?.selectedServers(preferences, executable: target.binary) ?? []
         try turn.run.run(
           account: target.account, home: root, cwd: cwd, choice: target.choice, session: turn.session,
-          prompt: prompt, executable: target.binary, images: turn.images
+          prompt: input, executable: target.binary, images: turn.images, servers: servers
         ) { event in
           DispatchQueue.main.async {
             self.receive(event, key: key, nonce: turn.nonce, account: target.account)

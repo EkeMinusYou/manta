@@ -25,7 +25,7 @@ final class ACPTurn {
     }
 
     func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = [],
-             link: CLILink? = nil) throws {
+             link: CLILink? = nil, servers: [MCPServer] = []) throws {
         let response = try wire.rpc("initialize", [
             "protocolVersion": 1,
             "clientCapabilities": [:],
@@ -52,7 +52,20 @@ final class ACPTurn {
                 throw AgentFailure(message: "OpenCode Go には OpenCode CLI v2 が必要です。")
             }
         }
-        var params: WireObject = ["cwd": cwd.path, "mcpServers": []]
+        let definitions = try servers.map { server -> WireObject in
+            var entry = server.definition
+            entry["name"] = server.name
+            if server.url != nil {
+                guard dict(capabilities["mcpCapabilities"])["http"] as? Bool == true else {
+                    throw AgentFailure(message: "このエージェントは HTTP MCP に対応していません。" + server.name)
+                }
+                entry["headers"] = []
+            } else {
+                entry["env"] = []
+            }
+            return entry
+        }
+        var params: WireObject = ["cwd": cwd.path, "mcpServers": definitions]
         let opened: WireObject
         if let session {
             params["sessionId"] = session

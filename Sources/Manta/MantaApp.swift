@@ -4,6 +4,7 @@ import SwiftUI
 struct MantaApp: App {
   @StateObject private var profiles = ProfileController(
     root: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"),
+    skillDirectory: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agents/skills"),
     readUsage: { try QuotaReader.read($0, home: $1, executable: $2) })
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
 
@@ -77,7 +78,7 @@ private struct MantaWindow: View {
     }
     .onChange(of: store.showsSettings) {
       store.markConversationRead()
-      NSApp.keyWindow?.makeFirstResponder(nil)
+      if store.showsSettings { NSApp.keyWindow?.makeFirstResponder(nil) }
     }
     .modifier(ErrorAlert(sheet: nil))
     .environmentObject(store)

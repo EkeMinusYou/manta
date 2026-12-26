@@ -9,6 +9,7 @@ struct ConversationInput: NSViewRepresentable {
   let hint: String
   let lineLimit: Int
   let send: (Bool) -> Void
+  let skillKey: (UInt16) -> Bool
   let pasteImages: (NSPasteboard) -> Bool
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -55,10 +56,14 @@ struct ConversationInput: NSViewRepresentable {
       input.insertionPointColor = NSColor(display.textColor)
     }
     input.setAccessibilityLabel(hint)
+    input.skillKey = skillKey
     input.send = send
     input.pasteImages = pasteImages
     if !input.hasMarkedText(), !input.string.utf8.elementsEqual(text.utf8) {
       input.string = text
+      if text.hasPrefix("/") && text.hasSuffix(" ") {
+        input.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+      }
       input.undoManager?.removeAllActions(withTarget: input)
       scroll.invalidateIntrinsicContentSize()
     }
@@ -70,6 +75,7 @@ struct ConversationInput: NSViewRepresentable {
     coordinator.input = nil
     input.delegate = nil
     input.focusChanged = nil
+    input.skillKey = nil
     input.send = nil
     input.pasteImages = nil
     input.requestFocus(false)
@@ -139,11 +145,14 @@ func isChatPasteShortcut(_ key: String?, modifiers: NSEvent.ModifierFlags, isCom
 
 final class ConversationTextView: NSTextView {
   var send: ((Bool) -> Void)?
+  var skillKey: ((UInt16) -> Bool)?
   var pasteImages: ((NSPasteboard) -> Bool)?
   var focusChanged: (() -> Void)?
   private var wantsFocus = false
 
   override func keyDown(with event: NSEvent) {
+    if !hasMarkedText(), event.modifierFlags.intersection([.control, .shift, .option, .command]).isEmpty,
+       skillKey?(event.keyCode) == true { return }
     if isChatPasteShortcut(event.charactersIgnoringModifiers, modifiers: event.modifierFlags,
                            isComposing: hasMarkedText()) {
       if !event.isARepeat { paste(nil) }

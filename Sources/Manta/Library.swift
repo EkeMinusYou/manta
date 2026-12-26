@@ -6,6 +6,7 @@ struct MantaError: LocalizedError {
 }
 
 struct Library: Codable {
+  var resources: ResourcePreferences?
   var bots: [Bot] = []
   var accounts: [Account] = []
   var projects: [Project] = []

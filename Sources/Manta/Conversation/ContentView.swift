@@ -150,6 +150,9 @@ struct ContentView: View {
     }
     .environmentObject(store.scheduler)
     .environmentObject(store.services)
+    .onChange(of: sidebarVisible) {
+      if store.page.hasTimeline { store.composerFocusRequest += 1 }
+    }
     .onAppear { if running > 0 && detail == nil { detail = .work } }
     .onChange(of: store.selected) {
       focusedJobID = store.jobFocus

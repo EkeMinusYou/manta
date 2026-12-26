@@ -5,7 +5,7 @@ extension Preview {
   static func workday(home: URL) throws {
     let names = CommandLine.arguments.dropFirst()
     if !names.isEmpty && !names.contains(where: { $0.hasPrefix("desk-") }) { return }
-    let profiles = ProfileController(root: home, executable: { _ in nil })
+    let profiles = ProfileController(root: home, skillDirectory: home.appendingPathComponent("demo/skills"), executable: { _ in nil })
     defer { withExtendedLifetime(profiles) {} }
     guard let store = profiles.active else { throw MantaError("Could not open sample profile") }
     func screen(_ name: String, _ page: DeskPage, botID: String? = nil) throws {
@@ -150,6 +150,25 @@ extension Preview {
     store.openBotChat(mina.id, push: false)
     try render(ContentView(), store, "desk-bot-chat", 1280, 820)
     try render(ContentView(), store, "desk-bot-chat-compact", 860, 600, dark: true)
+    guard let sampleCatalog = store.resources(for: work) else { throw MantaError("Missing demo resources") }
+    for (base, name, summary) in [
+      (sampleCatalog.shared, "release", "リリースノートを作成する"),
+      (sampleCatalog.roots[0].0, "review", "差分を確認し、リスクとテスト結果を整理する")
+    ] {
+      let folder = base.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try "---\ndescription: \(summary)\n---\n".write(to: folder.appendingPathComponent("SKILL.md"),
+                                                    atomically: true, encoding: .utf8)
+    }
+    try #"{"mcpServers":{"design-tools":{"command":"design-tools"}}}"#
+      .write(to: sampleCatalog.commonMCP, atomically: true, encoding: .utf8)
+    store.draft = "/re"
+    try render(ContentView(), store, "desk-skills-wide", 1280, 820)
+    try render(ContentView(), store, "desk-skills-compact", 860, 600, dark: true)
+    store.settingsPage = .resources
+    try render(SettingsView(), store, "desk-tools", 1160, 800)
+    try render(SettingsView(), store, "desk-tools-compact", 860, 600, dark: true)
+    store.draft = ""
     try screen("profile", .profile, botID: mina.id)
     try screen("services", .services)
     try screen("reviews", .reviews)

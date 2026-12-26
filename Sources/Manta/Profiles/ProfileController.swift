@@ -5,13 +5,15 @@ final class ProfileController: ObservableObject {
   @Published private(set) var catalog: ProfileCatalog?
   @Published var error: String?
   private(set) var stores: [String: Store] = [:]
+  let skillDirectory: URL?
   private let root: URL
   private let managedPath: String
   private let readUsage: UsageReader?
   private let executable: (Provider) -> URL?
 
-  init(root: URL, readUsage: UsageReader? = nil, executable: @escaping (Provider) -> URL? = Workspace.executable) {
+  init(root: URL, skillDirectory: URL? = nil, readUsage: UsageReader? = nil, executable: @escaping (Provider) -> URL? = Workspace.executable) {
     self.root = root
+    self.skillDirectory = skillDirectory
     managedPath = root.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
     self.readUsage = readUsage
     self.executable = executable

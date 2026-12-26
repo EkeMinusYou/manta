@@ -46,6 +46,7 @@ final class Store: ObservableObject {
   }
   @Published var messages = [Message]()
   @Published var pending = [Approval]()
+  @Published var composerFocusRequest = 0
   @Published var draft = ""
   @Published var outbox: [String: [OutgoingChat]] = [:]
   @Published var draftImages: [ChatImage] = []
