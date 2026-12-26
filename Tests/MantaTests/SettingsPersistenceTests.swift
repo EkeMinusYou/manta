@@ -23,7 +23,7 @@ struct SettingsPersistenceTests {
       status: "承認待ち")
     let next = Job(botID: original.id, project: project, choice: original.main, prompt: "別件")
     let proposal = Approval(
-      botID: original.id, detail: "別件", options: ["ワーカーを開始", "拒否"], action: .worker(next))
+      botID: original.id, detail: "別件", options: ["タスク開始", "拒否"], action: .worker(next))
     var replies = [Int?]()
     let worker = Turn(botID: original.id, jobID: job.id, scheduled: nil, choice: job.choice)
     let request = Approval(
@@ -81,7 +81,7 @@ struct SettingsPersistenceTests {
     #expect(store.saveBot(bot))
     let job = Job(botID: bot.id, project: project, choice: Choice(), prompt: "確認")
     let proposal = Approval(
-      botID: bot.id, detail: "確認", options: ["ワーカーを開始", "拒否"], action: .worker(job))
+      botID: bot.id, detail: "確認", options: ["タスク開始", "拒否"], action: .worker(job))
     store.pending = [proposal]
     let restore = try blockSaving(root)
 

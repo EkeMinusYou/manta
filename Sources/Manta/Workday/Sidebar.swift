@@ -53,7 +53,8 @@ struct DeskSidebar: View {
         ScrollView {
           VStack(spacing: compact ? 0 : 3) {
             navigation(.dashboard).id(DeskPage.dashboard)
-            navigation(.requests)
+            let count = store.visibleTasks.filter { $0.active || $0.goal?.state == .paused }.count
+            navigation(.requests, count: count > 0 ? String(count) : nil)
             navigation(.schedules)
             navigation(.approvals, count: String(store.pending.count), warning: !store.pending.isEmpty)
             let reviews = !hub.connections(for: [.github, .gitea]).isEmpty

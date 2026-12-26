@@ -35,6 +35,9 @@ struct Turn {
   var steps: [ToolStep] = []
   var searches = 0
   var session: String?
+  var goalID: String?
+  var goalRevision: Int?
+  var roundID: String?
   var control: ChatControl?
   var meteredTokens: Int?
   var steer: ((String, String) -> Void)?
@@ -46,7 +49,7 @@ struct Turn {
   var requestID: String?
   var replyToChat: String?
   var assignment: SpecialistRun?
-  var executionKey: String { assignment?.key ?? jobID ?? botID }
+  var executionKey: String { goalID.map { "goal/" + $0 } ?? assignment?.key ?? jobID ?? botID }
   var reply: MessageReply?
   var sendAfterCancel = false
   var cancelled = false
@@ -193,7 +196,7 @@ struct Directive: Codable {
     case (nil, nil, true):
       return .worker(path: Project.taskFolder.id, task: task)
     default:
-      throw MantaError("依頼先を特定できません。担当 Bot または作業先を一つ指定してください。")
+      throw MantaError("依頼先を特定できません。担当 Bot またはプロジェクトを一つ指定してください。")
     }
   }
 }
@@ -231,6 +234,7 @@ extension Turn {
               specialists: [Bot] = []) throws -> String {
     let workerOptions = """
       \(Self.nativeGuidance)
+      When a request names multiple registered projects, propose one scoped task per project in the same response. Never guess between ambiguous folders. Ask about missing code projects. For independent research or drafting without repository access use the dedicated worker folder without asking for a project. Keep ordinary questions in chat.
       Reserve Manta workers for project access, separate checkouts, independent or background work, or an explicitly requested account/model. Do not create a worker just to split a quick check.
       \(prefix){"project":"exact registered path","task":"specific requested work"}
       \(prefix){"worker":true,"task":"independent task such as research without repository access"}
@@ -264,7 +268,7 @@ extension Turn {
       Available Bots (ID · name · role, reference only):
       \(roster)
       """
-    let recent = try history.recent(limit: 16)
+    let recent = try goalID == nil ? history.recent(limit: 16) : []
     let start = recent.lastIndex { $0.id == summaryBoundary }.map { $0 + 1 } ?? recent.startIndex
     let prior = recent[start...].filter {
       $0.id != requestID && $0.id != reply?.id &&

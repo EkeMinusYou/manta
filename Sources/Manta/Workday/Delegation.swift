@@ -23,7 +23,7 @@ struct Delegation: Identifiable, Codable, Equatable {
     if blockedRequest == true { return "担当 Bot からの再委任や予約は実行できません。メイン担当から直接依頼してください。" }
     switch outcome {
     case .failed, .notStarted:
-      return "「依頼と結果」で担当 Bot またはワーカーを開き、詳細を確認してください。"
+      return "「タスク」で担当 Bot またはワーカーを開き、詳細を確認してください。"
     default: return nil
     }
   }

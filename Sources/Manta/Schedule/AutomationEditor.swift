@@ -20,7 +20,7 @@ struct AutomationEditor: View {
   }
   private var problem: String? {
     if !value.assigned, existing == nil { return "仕事を担当する Bot を選んでください。" }
-    if value.assigned && missingProject { return "この Bot の担当外です。別の作業先を選ぶか、Bot の設定で追加してください。" }
+    if value.assigned && missingProject { return "この Bot の担当外です。別のプロジェクトを選ぶか、Bot の設定で追加してください。" }
     if value.assigned, let issue = store.scheduleProblem(value) { return issue }
     if changedTime, let first = value.firstRun,
       (value.calendar.dateInterval(of: .minute, for: first)?.start ?? first) <= Date()
@@ -52,7 +52,7 @@ struct AutomationEditor: View {
     }
     return value.project == nil
       ? "Bot が会話で回答します。作業の委任には確認が必要です。"
-      : "指定した作業先でワーカーを開始します。\n操作の承認が必要な場合は回答を待ちます。"
+      : "指定したプロジェクトでタスク開始します。\n操作の承認が必要な場合は回答を待ちます。"
   }
 
   var body: some View {
@@ -141,9 +141,9 @@ struct AutomationEditor: View {
 
   private var project: some View {
     VStack(alignment: .leading, spacing: 6) {
-      SettingsLine(title: "作業先") {
+      SettingsLine(title: "プロジェクト") {
         ChoiceMenu(
-          label: "作業先", selection: $value.project,
+          label: "プロジェクト", selection: $value.project,
           options: DropdownOption.destinations(store.projects(for: value.botID), current: value.project))
           .disabled(!value.assigned)
       }

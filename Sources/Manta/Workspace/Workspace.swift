@@ -179,7 +179,7 @@ enum Workspace {
         }
         let folder = try existingDirectory(URL(fileURLWithPath: project.path, isDirectory: true))
         guard folder.path == project.path else {
-            throw WorkspaceError("登録した作業先の場所が変わっています。Bot の設定でフォルダを選び直してください。")
+            throw WorkspaceError("登録したプロジェクトの場所が変わっています。Bot の設定でフォルダを選び直してください。")
         }
         return folder
     }

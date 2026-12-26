@@ -312,10 +312,10 @@ struct ContentView: View {
           Button {
             store.sheet = .work
           } label: {
-            Label("新しい依頼", systemImage: "plus")
+            Label("新規タスク", systemImage: "plus")
           }
           .mantaButtonStyle(.manta(.link))
-          .help("ワーカーに依頼（⇧⌘N）")
+          .help("新規タスク（⇧⌘N）")
         }
         Button {
           toggle(tab)

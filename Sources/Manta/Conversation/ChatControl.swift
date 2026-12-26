@@ -16,6 +16,18 @@ struct BotGoal: Codable {
   enum State: String, Codable {
     case running = "実行中", paused = "一時停止", done = "達成", cancelled = "中止"
   }
+  var owner: String?
+  var returnBot: String?
+  var returnMessage: String?
+  var author: String?
+  var origin: String?
+  var projects: [Project]?
+  var created: Date?
+  var session: String?
+  var inFlight: Bool?
+  var revision: Int?
+  func executionKey(_ key: String) -> String { "goal/" + key }
+
   var choice: Choice
   var task: String
   var state = State.running
@@ -72,31 +84,19 @@ extension Store {
       return
     }
     if name == "/goal", ["pause", "cancel", "resume", ""].contains(argument) {
-      guard var goal = library.goals?[id] else { throw MantaError("例　/goal 検索機能を修正し、テストを通す") }
-      if goal.state == .done || goal.state == .cancelled {
-        commandInfo[id] = goal.progress
-        return
+      let matches = (library.goals ?? [:]).filter {
+        ($0.value.owner ?? $0.key) == id && [.running, .paused].contains($0.value.state)
       }
-      switch argument {
-      case "pause", "cancel":
-        goal.state = argument == "pause" ? .paused : .cancelled
-        if turns[id]?.control == .goal { cancel(id) }
-        if argument == "cancel", let key = goal.waiting {
-          for approval in pending where approval.workID == key { answer(approval, nil) }
-          for (keyID, turn) in turns where turn.requestKey == key || library.jobs.contains(where: { $0.id == keyID && $0.requestKey == key }) {
-            cancel(keyID)
-          }
-        }
-      case "resume":
-        guard goal.state == .paused, goal.choice == bot.main else { throw MantaError("停止中の目標と担当設定を確認してください。") }
-        goal.checkpoint = goal.rounds + 12
-        if let limit = goal.limit { throw MantaError(limit + "中止して新しい目標を設定してください。") }
-        goal.state = .running
-      default: commandInfo[id] = goal.progress.isEmpty ? goal.task : goal.progress
+      guard matches.count == 1, let key = matches.keys.first else {
+        if matches.isEmpty { throw MantaError("例　/goal 検索機能を修正し、テストを通す") }
+        throw MantaError("複数のタスクがあります。「タスク」で対象を選んでください。")
       }
-      library.goals?[id] = goal
-      save()
-      advanceGoals()
+      if argument.isEmpty { navigate(.request(key)) }
+      else { try controlTask(key, argument) }
+      return
+    }
+    if name == "/goal" {
+      try startGoal(argument, bot: bot)
       return
     }
     if name == "/plan", argument == "cancel" {
@@ -113,20 +113,6 @@ extension Store {
       save()
       return
     }
-    if name == "/goal" {
-      guard library.goals?[id]?.state != .running, library.goals?[id]?.state != .paused else {
-        throw MantaError("この Bot には目標があります。変更するには先に中止してください。")
-      }
-      let goal = try BotGoal(argument, choice: bot.main)
-      let account = try library.account(bot.main, for: id, home: home)
-      guard executable(account.provider) != nil else { throw MantaError("CLI が見つかりません。") }
-      var updated = library
-      if updated.goals == nil { updated.goals = [:] }
-      updated.goals?[id] = goal
-      guard saveSettings(updated) else { throw MantaError(error ?? "目標を保存できませんでした。") }
-      advanceGoals()
-      return
-    }
     if name == "/plan" {
       guard !argument.isEmpty, library.plans?[id] == nil else {
         throw MantaError("計画する内容を入力してください。既存の計画は承認または破棄してください。")
@@ -140,59 +126,161 @@ extension Store {
     else { throw MantaError(error ?? "開始できませんでした。") }
   }
 
+  func startGoal(_ input: String, bot: Bot, projects: [Project] = [], origin: String? = nil,
+                 waiting: String? = nil) throws {
+    var goal = try BotGoal(input, choice: bot.main)
+    let account = try library.account(bot.main, for: bot.id, home: home)
+    guard executable(account.provider) != nil, library.conversation(bot.id) == bot,
+          projects.allSatisfy({ canAssign($0, to: bot.id) }) else {
+      throw MantaError("担当の設定と CLI を確認してください。")
+    }
+    goal.owner = bot.id
+    goal.author = bot.name
+    goal.created = Date()
+    goal.projects = projects.isEmpty ? nil : projects
+    if origin == nil && page == .chat && bot.id != mainBotID {
+      goal.returnBot = mainBotID
+      goal.returnMessage = try record(mainBotID, "user", goal.task)
+    }
+    goal.origin = try origin ?? record(bot.id, "user", goal.task)
+    goal.waiting = waiting
+    goal.results = waiting.map { [$0] } ?? []
+    var updated = library
+    if updated.goals == nil { updated.goals = [:] }
+    updated.goals?["task/" + UUID().uuidString] = goal
+    guard saveSettings(updated) else { throw MantaError(error ?? "タスクを保存できませんでした。") }
+    advanceGoals()
+  }
+
+  func controlTask(_ key: String, _ action: String, instruction: String = "") throws {
+    guard var goal = library.goals?[key], goal.state == .running || goal.state == .paused else { return }
+    let owner = goal.owner ?? key
+    switch action {
+    case "pause": goal.state = .paused
+    case "cancel": goal.state = .cancelled
+    case "resume":
+      guard goal.state == .paused, goal.choice == library.conversation(owner)?.main,
+            turns[goal.executionKey(key)] == nil else { throw MantaError("担当設定と停止状態を確認してください。") }
+      goal.checkpoint = goal.rounds + 12
+      if let limit = goal.limit { throw MantaError(limit + "新規タスクで続けてください。") }
+      goal.state = .running
+    case "append":
+      let text = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else { return }
+      goal.instructions.append(text)
+      goal.revision = goal.instructions.count
+    default: return
+    }
+    library.goals?[key] = goal
+    if action == "cancel" {
+      cancel(goal.executionKey(key))
+      for round in goal.results { stopWork(round) }
+    }
+    save()
+    advanceGoals()
+  }
+
+  func stopWork(_ key: String) {
+    for item in pending where item.workID == key { answer(item, nil) }
+    for turn in Array(turns.values) where turn.requestKey == key ||
+      library.jobs.contains(where: { $0.id == turn.jobID && $0.requestKey == key }) {
+      cancel(turn.executionKey)
+    }
+  }
+
   func advanceGoals() {
     guard readable else { return }
-    for (id, var goal) in library.goals ?? [:] where goal.state == .running {
-      if let deadline = goal.deadline, deadline <= Date(), turns[id]?.control == .goal {
-        library.goals?[id]?.state = .paused
-        library.goals?[id]?.progress = "時間の上限です。"
-        cancel(id)
+    for (key, var goal) in library.goals ?? [:] where goal.state == .running {
+      let id = goal.owner ?? key
+      let execution = goal.executionKey(key)
+      if let deadline = goal.deadline, deadline <= Date(), turns[execution] != nil {
+        library.goals?[key]?.state = .paused
+        library.goals?[key]?.progress = "時間の上限です。"
+        cancel(execution)
         save()
         continue
       }
-      guard turns[id] == nil, outbox[id]?.isEmpty != false else { continue }
-      if let key = goal.waiting {
-        let work = workItem(key)
+      guard turns[execution] == nil else { continue }
+      if let waiting = goal.waiting {
+        let work = executionItem(waiting)
         if work?.active == true { continue }
         if work?.status != "完了" {
           goal.state = .paused
-          goal.progress = "依頼結果を確認してください。"
+          goal.progress = "実行結果を確認してください。"
+        } else if let work {
+          var reports = [String]()
+          if let receipt = work.receipt, let report = receipt.reportID,
+             let text = try? history(id).message(report)?.text { reports.append(String(text.prefix(6000))) }
+          for job in work.jobs where job.delegationID == nil && (job.botID == id || job.chatBotID == id) {
+            if let result = job.taskResult { reports.append(String(result.prefix(4000))) }
+            else if let reply = job.resultMessageID, let text = try? history(job.botID).message(reply)?.text {
+              reports.append(String(text.prefix(4000)))
+            }
+          }
+          goal.progress = String(reports.joined(separator: "\n").prefix(10000))
         }
         goal.waiting = nil
       }
-      if goal.choice != library.conversation(id)?.main || goal.limit != nil {
+      if goal.choice != library.conversation(id)?.main || goal.limit != nil ||
+         goal.projects?.contains(where: { !canAssign($0, to: id) }) == true {
         goal.state = .paused
-        goal.progress = goal.limit ?? "Bot の設定が変わりました。"
+        goal.progress = goal.limit ?? "担当の設定が変わりました。"
       }
       if goal.state == .running {
-        goal.rounds += 1
-        library.goals?[id] = goal
-        let prompt = "/goal \(goal.task)" + (goal.rounds == 1 ? "" : "\n（自動継続 \(goal.rounds) 回目）")
-        if submit(id, prompt, control: .goal) { save(); continue }
-        goal.state = .paused
-        goal.progress = error ?? "開始できませんでした。"
+        do {
+          _ = try library.account(goal.choice, for: id, home: home)
+          if goal.origin == nil {
+            goal.origin = goal.results.compactMap { executionItem($0)?.receipt?.origin }.first
+            if goal.origin == nil { goal.origin = try record(id, "user", goal.task) }
+          }
+          goal.rounds += 1
+          goal.inFlight = true
+          let round = execution + "/" + UUID().uuidString
+          goal.results.append(round)
+          library.goals?[key] = goal
+          try library.save(home)
+          var turn = Turn(botID: id, jobID: nil, scheduled: nil)
+          turn.control = .goal
+          turn.goalID = key
+          turn.roundID = round
+          turn.goalRevision = goal.revision
+          turn.request = goal.task
+          turn.requestID = goal.origin
+          turn.session = goal.session
+          try converse(turn, context: "")
+          continue
+        } catch {
+          goal.state = .paused
+          goal.inFlight = false
+          goal.progress = error.localizedDescription
+          self.error = goal.progress
+        }
       }
-      library.goals?[id] = goal
+      library.goals?[key] = goal
       save()
     }
   }
 
   func finishGoal(_ turn: Turn, result: String, outcome: WorkOutcome) {
-    let id = turn.botID
-    guard var goal = library.goals?[id], goal.state == .running else { return }
+    guard let key = turn.goalID, var goal = library.goals?[key] else { return }
+    goal.inFlight = false
+    goal.session = outcome == .completed ? turn.session : nil
+    defer { library.goals?[key] = goal }
+    guard goal.state != .cancelled else { return }
     let (answer, directives) = turn.parse()
     let state = directives.compactMap(\.goal).last
     let last = String(result.prefix(1800))
-    if let key = turn.requestKey, workItem(key) != nil {
-      goal.results.append(key)
-      if pending.contains(where: { $0.workID == key }) { goal.waiting = key }
+    if let round = turn.requestKey, pending.contains(where: { $0.workID == round }) {
+      goal.waiting = round
     }
     if outcome != .completed {
       goal.state = .paused
-    } else if goal.waiting == nil {
+    } else if goal.waiting == nil && goal.revision == turn.goalRevision {
       if state == "complete", !answer.isEmpty {
         goal.state = .done
-        attempt { try record(id, "system", "目標を達成しました · " + goal.task) }
+        if let bot = goal.returnBot, let origin = goal.returnMessage {
+          attempt { try record(bot, "system", answer, requestID: origin) }
+        }
         NSApp?.requestUserAttention(.informationalRequest)
       } else if state != "continue" || goal.progress == last || answer.isEmpty {
         goal.state = .paused
@@ -203,7 +291,6 @@ extension Store {
       goal.state = .paused
       goal.progress = "トークン使用量を取得できません。"
     }
-    library.goals?[id] = goal
   }
 
   func finishNote(_ turn: Turn, failure: String?) {

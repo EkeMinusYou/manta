@@ -136,7 +136,7 @@ extension ProposalTests {
       }, upkeep: { _ in })
     #expect(store.approvals.isEmpty && store.jobs.isEmpty)
     let report = try #require(store.scheduler.runs.first?.result)
-    #expect(report.contains("作業先") && report.contains("アカウント"))
+    #expect(report.contains("プロジェクト") && report.contains("アカウント"))
     #expect(store.messages.last?.text.contains("未実行") == true)
     bot.projectIDs = []
     #expect(store.saveBot(bot))

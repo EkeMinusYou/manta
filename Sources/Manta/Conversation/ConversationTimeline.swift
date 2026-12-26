@@ -158,40 +158,38 @@ struct ConversationTimeline: View {
     }
   }
 
-  private func workByMessage(_ messageIDs: Set<String>) -> [String?: [Job]] {
-    var grouped = [String?: [Job]]()
-    for job in store.library.jobs {
+  private func workByMessage(_ messageIDs: Set<String>) -> [String?: [WorkItem]] {
+    var grouped = [String?: [WorkItem]]()
+    for task in store.workItems {
       let origin: String?
-      if job.botID == bot.id {
+      if let source = task.source, source.conversation == bot.id {
+        origin = source.message
+      } else if let goal = task.goal, goal.owner == bot.id {
+        origin = goal.origin
+      } else if let job = task.jobs.first(where: { $0.botID == bot.id }) {
         origin = job.originMessageID
-      } else if let id = job.chatOrigin, (job.chatBotID ?? Library.initialBotID) == bot.id {
-        origin = id
-      } else {
-        continue
-      }
-      grouped[origin.flatMap { messageIDs.contains($0) ? $0 : nil }, default: []].append(job)
+      } else { continue }
+      if let origin, messageIDs.contains(origin) {
+        grouped[origin, default: []].append(task)
+      } else if task.active { grouped[nil, default: []].append(task) }
     }
     return grouped
   }
 
-  private func workLinks(_ jobs: [Job]) -> some View {
+  private func workLinks(_ tasks: [WorkItem]) -> some View {
     VStack(spacing: 0) {
-      ForEach(jobs) { job in
-        let color = job.statusColor(display.accent)
-        Button {
-          showWork(job.id)
-        } label: {
+      ForEach(tasks) { task in
+        Button { store.navigate(.request(task.id)) } label: {
           HStack(spacing: 12) {
-            Image(systemName: job.icon).foregroundStyle(color).frame(width: 17)
-            Text(job.prompt).font(display.ui(14, .medium)).lineLimit(1)
-            Text(job.project.name).font(display.ui(12)).foregroundStyle(Color.mantaMuted)
-              .lineLimit(1).truncationMode(.middle).layoutPriority(-1)
+            Image(systemName: task.goal == nil ? "checklist" : "target")
+            Text(verbatim: task.title).font(display.ui(14, .medium)).lineLimit(1)
             Spacer(minLength: 0)
-            Text(job.status).foregroundStyle(color).font(display.ui(12, .semibold)).fixedSize()
+            Text(task.status).font(display.ui(12, .semibold)).fixedSize()
+              .foregroundStyle(task.needsAttention ? Color.mantaWarning : display.accent.ink)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.mantaMuted)
-          }.frame(minHeight: 47).contentShape(Rectangle())
-        }.mantaButtonStyle(.plain).help(job.project.path + "\n" + job.prompt)
-        if job.id != jobs.last?.id { Hairline().padding(.leading, 29) }
+          }.frame(minHeight: 44).contentShape(Rectangle())
+        }.mantaButtonStyle(.plain).help("タスクを開く")
+        if task.id != tasks.last?.id { Hairline() }
       }
     }
     .padding(.horizontal, 17)
@@ -296,16 +294,17 @@ struct ConversationTimeline: View {
     if message.role == "assistant", message.suggestion == nil, let request = message.requestID {
       let run = scheduler.runs.last { $0.botID == bot.id && $0.originMessageID == request }
       let key = run?.workID ?? WorkItem.key(bot.id, request)
-      let saved = run != nil || store.library.receipts?.contains { $0.id == key } == true
+      let task = store.library.goals?.first { ($0.value.owner ?? $0.key) == bot.id && $0.value.origin == request }
+      let saved = task != nil || run != nil || store.library.receipts?.contains { $0.id == key } == true
       Button {
-        if saved { store.navigate(.request(key)) }
+        if saved { store.navigate(.request(task?.key ?? key)) }
         else { store.attempt { _ = try store.keepResult(message, in: bot.id) } }
       } label: {
         Image(systemName: saved ? "bookmark.fill" : "bookmark")
           .font(.system(size: 13)).foregroundStyle(saved ? display.accent.ink : Color.mantaMuted)
       }.mantaButtonStyle(MessageActionStyle())
-        .help(saved ? "依頼と結果で開く" : "依頼と結果に残す")
-        .accessibilityLabel(saved ? "依頼と結果で開く" : "依頼と結果に残す")
+        .help(saved ? "タスクを開く" : "タスクに保存")
+        .accessibilityLabel(saved ? "タスクを開く" : "タスクに保存")
     }
     if message.role == "user" {
       let source = ScheduleSource(conversation: bot.id, message: message.id)

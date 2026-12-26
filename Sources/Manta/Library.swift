@@ -53,6 +53,14 @@ struct Library: Codable {
       }
       library.restoreProjectAssignments()
       library.recoverDelegations()
+      for (key, goal) in library.goals ?? [:] where goal.inFlight == true {
+        library.goals?[key]?.inFlight = false
+        library.goals?[key]?.session = nil
+        if goal.state == .running {
+          library.goals?[key]?.state = .paused
+          library.goals?[key]?.progress = "前回の実行結果を確認してから再開してください。"
+        }
+      }
       for i in library.receipts?.indices ?? 0..<0 where library.receipts?[i].outcome == nil {
         library.receipts?[i].outcome = .interrupted
       }

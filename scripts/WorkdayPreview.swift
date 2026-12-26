@@ -39,13 +39,33 @@ extension Preview {
     let owner = store.mainBotID
     var goal = try BotGoal("検索画面の修正と動作確認", choice: personal.chatDefault)
     goal.rounds = 2
-    store.library.goals = [owner: goal]
+    goal.owner = owner
+    goal.author = "Manta"
+    goal.created = Date()
+    goal.progress = "Web の検索テストが通りました。API の変更に承認が必要です。"
+    let before = store.messages
+    goal.origin = try store.record(owner, "user", "Web と API の検索エラーを直して。両方のテストが通るまでお願い。")
+    goal.results = ["sample-round"]
+    goal.waiting = "sample-round"
+    store.library.goals = ["task/sample": goal]
+    var finishedWeb = Job(botID: owner, project: web, choice: personal.chatDefault, prompt: "検索テストを確認", status: "完了")
+    finishedWeb.workID = "sample-round"
+    var waitingAPI = Job(botID: owner, project: api, choice: personal.chatDefault, prompt: "検索条件を更新", status: "承認待ち")
+    waitingAPI.workID = "sample-round"
+    store.library.jobs = [finishedWeb, waitingAPI]
+    store.pending = [Approval(botID: owner, jobID: waitingAPI.id, detail: "検索条件の検証処理を更新します。",
+      options: ["今回のみ許可", "拒否"], workID: "sample-round", action: .permission(key: waitingAPI.id, nonce: "sample", reply: { _ in }))]
+    try screen("task-list", .requests)
+    try screen("task-detail", .request("task/sample"))
+    store.pending = []
+    store.library.jobs = []
     try screen("goal", .chat)
     store.draft = "/"
     try screen("commands", .chat)
     store.draft = ""
     store.library.goals = nil
-    try render(ComposerActions(canDelegate: true) { _ in }, store, "desk-add-main", 208, 138)
+    store.messages = before
+    try render(ComposerActions(canDelegate: true) { _ in }, store, "desk-add-main", 208, 100)
     try render(ComposerActions(canDelegate: false) { _ in }, store, "desk-add-bot", 208, 100, dark: true)
     try screen("ready", .dashboard)
     try render(ContentView(), store, "desk-ready-wide", 1920, 1080, dark: true)

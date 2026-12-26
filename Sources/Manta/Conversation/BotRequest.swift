@@ -14,7 +14,7 @@ struct BotRequest: View {
     let targets = store.specialists.filter { selected.contains($0.id) }
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text("Bot に依頼").font(display.ui(19, .bold)).fixedSize()
+        Text("新規タスク · 複数の担当").font(display.ui(19, .bold)).fixedSize()
         Spacer()
         Text("\(store.mainBot?.name ?? "") から").lineLimit(1)
           .font(display.ui(13)).foregroundStyle(Color.mantaMuted)

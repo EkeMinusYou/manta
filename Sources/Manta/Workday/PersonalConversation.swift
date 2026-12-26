@@ -80,7 +80,7 @@ struct Dashboard: View {
   let hasInspector: Bool
 
   var body: some View {
-    let items = store.workItems
+    let items = store.visibleTasks
     let active = items.filter(\.active)
     let recent = items.filter { !$0.active }
     DeskScroll {
@@ -91,7 +91,7 @@ struct Dashboard: View {
       HStack {
         DeskTitle("進行中の仕事")
         Spacer()
-        Button("依頼と結果を開く") { store.navigate(.requests) }.mantaButtonStyle(.manta(.link))
+        Button("タスクを開く") { store.navigate(.requests) }.mantaButtonStyle(.manta(.link))
       }
       if active.isEmpty {
         idle
@@ -155,7 +155,7 @@ struct Dashboard: View {
     } else {
       DeskNote("今は実行中の仕事がありません。")
       HStack {
-        Button("新しい依頼") { store.sheet = .work }.mantaButtonStyle(.manta(.secondary))
+        Button("新規タスク") { store.sheet = .work }.mantaButtonStyle(.manta(.secondary))
         Button("仕事を予約") { store.editSchedule() }.mantaButtonStyle(.manta(.link))
       }
     }
@@ -178,7 +178,7 @@ struct HandoffPanel: View {
   var body: some View {
     VStack(alignment: .leading, spacing: layout.compactHeight ? 6 : 11) {
       HStack {
-        Label("ワーカーに渡す内容", systemImage: "checkmark.shield")
+        Label("タスクの開始前に確認", systemImage: "checkmark.shield")
           .font(display.ui(15, .bold)).foregroundStyle(Color.mantaWarning)
         Spacer()
         if store.approvals.count > 1 {
@@ -188,11 +188,11 @@ struct HandoffPanel: View {
       }
       let available = handoff.choices.filter { store.assignments.contains($0) }
       if available.isEmpty {
-        DeskNote("この仕事を任せられる Bot がいません。作業先とアカウントを設定してください。", warning: true)
+        DeskNote("この仕事を任せられる Bot がいません。プロジェクトとアカウントを設定してください。", warning: true)
       } else {
-        ChoiceMenu(label: "担当と作業先", selection: Binding(
+        ChoiceMenu(label: "担当とプロジェクト", selection: Binding(
           get: { selected?.id ?? "" }, set: { store.handoffTargets[approval.id] = $0 }),
-          options: [.init("", "担当と作業先を選択")] + available.map(option))
+          options: [.init("", "担当とプロジェクトを選択")] + available.map(option))
         if let selected {
           let account = store.accounts.first { $0.id == selected.choice.accountID }
           let mode = selected.choice.mode.isEmpty ? "既定の権限" : selected.choice.mode
@@ -212,7 +212,7 @@ struct HandoffPanel: View {
         Spacer(minLength: 0)
         Button("下書きに戻す") { store.returnHandoff(approval.id, text: text) }
           .mantaButtonStyle(.manta(.plain))
-        Button("ワーカーを開始") {
+        Button("タスク開始") {
           if let selected { _ = store.confirmHandoff(approval.id, assignment: selected, task: text) }
         }.mantaButtonStyle(.manta(.primary))
           .disabled(selected == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

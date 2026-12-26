@@ -30,6 +30,7 @@ struct DeskLocation {
   let requestAnchor: String?
   let requestFilter: String
   let scheduledOnly: Bool
+  let taskFilter: TaskFilter
   let agendaDay: Int
 }
 
@@ -73,7 +74,7 @@ extension Store {
       backStack.append(DeskLocation(
         page: page, selected: selected,
         source: sourceMessageID, index: historyIndex, job: jobFocus,
-        requestAnchor: anchor, requestFilter: requestFilter, scheduledOnly: scheduledOnly,
+        requestAnchor: anchor, requestFilter: requestFilter, scheduledOnly: scheduledOnly, taskFilter: taskFilter,
         agendaDay: agendaDay))
       if backStack.count > 32 { backStack.removeFirst() }
     }
@@ -81,6 +82,7 @@ extension Store {
     if target == .requests && page != .requests {
       requestFilter = ""
       scheduledOnly = false
+      taskFilter = .all
       requestAnchor = nil
     }
     if destination != selected || target != .conversation { jobFocus = nil }
@@ -103,6 +105,7 @@ extension Store {
       requestAnchor = previous.requestAnchor
       requestFilter = previous.requestFilter
       scheduledOnly = previous.scheduledOnly
+      taskFilter = previous.taskFilter
     }
     if previous.page.hasTimeline, page == previous.page {
       if selected == previous.selected {
@@ -173,8 +176,8 @@ extension DeskPage {
     switch self {
     case .dashboard: "ダッシュボード"
     case .chat: "メインチャット"
-    case .requests: "依頼と結果"
-    case .request: "依頼の詳細"
+    case .requests: "タスク"
+    case .request: "タスクの詳細"
     case .schedules: "スケジュール"
     case .schedule: "予約の詳細"
     case .profile: "Bot の概要"

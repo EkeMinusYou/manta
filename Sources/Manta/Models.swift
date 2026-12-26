@@ -139,6 +139,7 @@ struct Job: Identifiable, Codable {
   var workID: String?
   var botName: String?
   var resultMessageID: String?
+  var taskResult: String?
   var chatOrigin: String?
   var chatBotID: String?
   var delegationID: String?

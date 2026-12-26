@@ -68,7 +68,7 @@ struct ComposerAddButton: View {
       Image(systemName: "plus").font(.system(size: 17, weight: .medium))
     }
     .mantaButtonStyle(PanelButton(selected: showing))
-    .accessibilityLabel("画像を添付・依頼").help("画像を添付・依頼")
+    .accessibilityLabel("画像を添付・新規タスク").help("画像を添付・新規タスク")
     .mantaPopover(isPresented: $showing, arrowEdge: .top) {
       ComposerActions(canDelegate: store.page == .chat && store.mainBotID == botID) { action in
         showing = false
@@ -97,10 +97,7 @@ struct ComposerActions: View {
       ChatActionRow(title: "画像を添付", icon: "photo") { select(.image) }
         .help("Ctrl+V または ⌘V で貼り付け")
       Hairline().padding(.horizontal, 8).padding(.vertical, 4)
-      ChatActionRow(title: "ワーカーに依頼", icon: "square.stack.3d.up") { select(.worker) }
-      if canDelegate {
-        ChatActionRow(title: "Bot に依頼", icon: "arrow.turn.up.right") { select(.delegate) }
-      }
+      ChatActionRow(title: "新規タスク", icon: "checklist") { select(.worker) }
     }.padding(6).frame(width: 208)
   }
 }

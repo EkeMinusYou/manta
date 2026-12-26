@@ -35,12 +35,11 @@ struct WorkerPanel: View {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 16) {
           if active.isEmpty && previous.isEmpty {
-            let empty = store.projects(for: store.selected).isEmpty
-            Text(empty ? "作業先を設定" : "ワーカーに依頼する").font(display.ui(16, .bold))
-            Text(empty ? "この Bot に任せるフォルダを選んでください。" : "フォルダごとにワーカーが作業し、この会話に結果を届けます。")
+            Text("タスクを開始する").font(display.ui(16, .bold))
+            Text("調査や資料作成にはプロジェクトの登録は不要です。")
               .foregroundStyle(Color.mantaMuted).lineSpacing(4)
-            Button(empty ? "Bot の作業先を設定" : "新しい依頼") {
-              if empty { store.openSettings(tab: .projects) } else { store.sheet = .work }
+            Button("新規タスク") {
+              store.sheet = .work
             }.mantaButtonStyle(.manta(.secondary))
           }
           if !active.isEmpty {

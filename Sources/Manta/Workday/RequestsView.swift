@@ -1,5 +1,17 @@
 import SwiftUI
 
+enum TaskFilter: String, CaseIterable {
+  case all = "すべて", attention = "要確認", running = "進行中", complete = "完了"
+  func includes(_ item: WorkItem) -> Bool {
+    switch self {
+    case .all: true
+    case .attention: item.needsAttention
+    case .running: item.active && !item.needsAttention
+    case .complete: item.status == "完了"
+    }
+  }
+}
+
 struct RequestsView: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
@@ -11,36 +23,39 @@ struct RequestsView: View {
   @State private var failed = false
 
   var body: some View {
-    let source = WorkItem.collect(jobs: store.library.jobs, runs: scheduler.runs,
-                                  receipts: store.library.receipts ?? [], approvals: store.pending)
-      .filter { !store.scheduledOnly || $0.run != nil }
+    let tasks = store.visibleTasks.filter { !store.scheduledOnly || $0.run != nil }
+    let source = tasks.filter(store.taskFilter.includes)
     let query = ResultSearch(store.requestFilter, items: source)
     let searching = !query.term.isEmpty && searched != query
     let items = source.filter { item in
       if query.term.isEmpty || (!searching && hits.contains(item.id)) { return true }
       let fields = [item.title, item.assignee(in: store.library), item.status, item.run?.prompt ?? "",
-                    item.run?.result ?? ""] + item.accountIDs
+                    item.run?.result ?? "", item.goal?.progress ?? ""] + item.accountIDs
+      if item.goal?.projects?.contains(where: { $0.path.localizedStandardContains(query.term) }) == true { return true }
       return fields.contains { $0.localizedStandardContains(query.term) }
         || item.jobs.contains { $0.project.path.localizedStandardContains(query.term)
-          || $0.prompt.localizedStandardContains(query.term) }
+          || $0.prompt.localizedStandardContains(query.term) || $0.taskResult?.localizedStandardContains(query.term) == true }
     }
     VStack(spacing: 0) {
       HStack(spacing: 18) {
-        Segments(label: "依頼の絞り込み", selection: $store.scheduledOnly,
-                 items: [(false, "すべて"), (true, "予約から実行")])
-          .frame(width: 238)
-        Spacer(minLength: 0)
         HStack(spacing: 8) {
           Button { filtering = true } label: { Image(systemName: "magnifyingglass") }
-            .mantaButtonStyle(.plain).keyboardShortcut("f").help("検索（⌘F）").accessibilityLabel("依頼を検索")
-          TextField("依頼・担当・結果を検索", text: $store.requestFilter)
+            .mantaButtonStyle(.plain).keyboardShortcut("f").help("検索（⌘F）").accessibilityLabel("タスクを検索")
+          TextField("タスク名・担当・プロジェクト・結果を検索", text: $store.requestFilter)
             .textFieldStyle(.plain).font(display.ui(13)).focused($filtering)
           if !store.requestFilter.isEmpty {
             Button { store.requestFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
               .mantaButtonStyle(.plain).help("検索を解除").accessibilityLabel("検索を解除")
           }
-        }.foregroundStyle(Color.mantaMuted).fieldBorder(focused: filtering).frame(maxWidth: 290)
+        }.foregroundStyle(Color.mantaMuted).fieldBorder(focused: filtering).frame(maxWidth: .infinity)
       }.padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 10)
+      HStack(spacing: 12) {
+        Segments(label: "タスクの絞り込み", selection: $store.taskFilter,
+                 items: TaskFilter.allCases.map { ($0, $0.rawValue) })
+          .frame(maxWidth: 386)
+        Spacer(minLength: 0)
+        Toggle("予約のみ", isOn: $store.scheduledOnly).toggleStyle(.switch).controlSize(.small).fixedSize()
+      }.padding(.horizontal, 32).padding(.vertical, 8)
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 0) {
@@ -105,14 +120,17 @@ struct RequestsView: View {
   private var empty: some View {
     VStack(alignment: .leading, spacing: 15) {
       if !store.requestFilter.isEmpty {
-        DeskTitle("一致する依頼がありません")
+        DeskTitle("一致するタスクがありません")
         Button("検索を解除") { store.requestFilter = "" }.mantaButtonStyle(.manta(.link))
+      } else if store.taskFilter != .all {
+        DeskTitle("該当するタスクはありません")
+        Button("すべて表示") { store.taskFilter = .all }.mantaButtonStyle(.manta(.link))
       } else if store.scheduledOnly {
         DeskTitle("予約の実行履歴はまだありません")
         Button("スケジュールを見る") { store.navigate(.schedules) }.mantaButtonStyle(.manta(.link))
       } else {
-        DeskTitle("依頼した仕事はここに残ります")
-        DeskNote("チャットで作った資料、ワーカーに任せた作業、予約した仕事の結果をまとめて確認できます。")
+        DeskTitle("タスクはまだありません")
+        DeskNote("チャットで仕事を頼むと、ここで進捗と結果を確認できます。")
         Button("チャットを開く") { store.navigate(.chat) }.mantaButtonStyle(.manta(.secondary))
       }
     }.padding(.top, 34)
@@ -130,7 +148,11 @@ struct WorkRow: View {
     let owner = item.assignee(in: store.library)
     let label: String
     if !item.approvals.isEmpty {
-      label = "確認が必要です"
+      let approval = item.approvals.first
+      let project = approval?.proposal?.project ?? item.jobs.first { $0.id == approval?.jobID }?.project
+      label = project.map { $0.name + " の承認が必要です" } ?? "確認が必要です"
+    } else if let goal = item.goal {
+      label = goal.progress.isEmpty ? "達成まで継続 · \(goal.rounds) 回目" : goal.progress
     } else if !item.delegations.isEmpty {
       let count = item.delegations.filter { $0.outcome == .completed }.count
       let unstarted = item.receipt?.unstartedCount ?? 0
@@ -204,12 +226,10 @@ struct RequestDetails: View {
   let hasInspector: Bool
 
   var body: some View {
-    let item = WorkItem.collect(jobs: store.library.jobs, runs: scheduler.runs,
-                                receipts: store.library.receipts ?? [], approvals: store.pending)
-      .first { $0.id == id }
+    let item = store.workItem(id)
     DeskScroll {
       if let item {
-        if !item.delegations.isEmpty {
+        if item.goal == nil && !item.delegations.isEmpty {
           DelegationProgress(item: item)
         } else {
           HStack(alignment: .top) {
@@ -218,9 +238,13 @@ struct RequestDetails: View {
             StatusPill(value: item.status)
           }
         }
-        if !hasInspector { RequestOrigin(item: item) }
-        ForEach(item.approvals.filter { item.delegationID(for: $0) == nil }) { confirmation in
-          PendingRow(approval: confirmation)
+        ForEach(item.approvals) { confirmation in
+          ApprovalPanel(item: confirmation).id(confirmation.id)
+        }
+        if let goal = item.goal {
+          TaskControls(item: item, goal: goal)
+        } else if item.active && item.run == nil {
+          Button("タスクを中止") { store.stopWork(item.id) }.mantaButtonStyle(.manta(.link))
         }
         if let run = item.run {
           if let prompt = run.prompt {
@@ -235,7 +259,7 @@ struct RequestDetails: View {
             DeskNote("実行中です。完了するとこの画面に結果が残ります。")
           }
         }
-        if let receipt = item.receipt {
+        if item.goal == nil, let receipt = item.receipt {
           HistoryText(conversation: receipt.botID, id: receipt.origin, label: "依頼内容")
           if let report = receipt.reportID {
             HistoryText(conversation: receipt.botID, id: report, label: "担当ごとの結果")
@@ -246,27 +270,105 @@ struct RequestDetails: View {
         }
         let directJobs = item.jobs.filter { $0.delegationID == nil }
         if !directJobs.isEmpty {
-          DeskTitle("ワーカー", size: 18)
+          DeskTitle(item.goal == nil ? "進捗" : "プロジェクトごとの結果", size: 18)
           ForEach(directJobs) { job in
             VStack(alignment: .leading, spacing: 15) {
               DeskRow(symbol: job.icon, title: job.project.name,
                       caption: job.choice.accountID + " · " + job.prompt, status: job.status) {
                 store.showJob(job)
               }
-              if item.run == nil, let response = job.resultMessageID {
+              if let result = job.taskResult {
+                MessageBody(text: result)
+              } else if item.run == nil, let response = job.resultMessageID {
                 HistoryText(conversation: job.botID, id: response, label: "結果")
-              } else if item.run == nil && !job.log.isEmpty {
+              } else if item.run == nil && !job.log.isEmpty && !job.active {
                 Text(verbatim: String(job.log.suffix(1700))).textSelection(.enabled)
                   .font(.system(.body, design: .monospaced))
               }
-              Button("作業ログと追加指示を開く") { store.showJob(job) }.mantaButtonStyle(.manta(.link))
+              HStack {
+                Button("実行の詳細・追加指示") { store.showJob(job) }.mantaButtonStyle(.manta(.link))
+                if job.active {
+                  Button("この作業を中断") { store.stopJob(job.id) }.mantaButtonStyle(.manta(.link))
+                } else if ["失敗", "中断"].contains(job.status) {
+                  Button("この作業を再試行") { store.followUp(job.id, job.prompt) }.mantaButtonStyle(.manta(.link))
+                }
+              }
             }
           }
         }
+        if !hasInspector { RequestOrigin(item: item) }
       } else {
-        DeskNote("この依頼は一覧から外れています。")
-        Button("依頼と結果へ") { store.navigate(.requests, push: false) }.mantaButtonStyle(.manta(.link))
+        DeskNote("このタスクは一覧から外れています。")
+        Button("タスクへ") { store.navigate(.requests, push: false) }.mantaButtonStyle(.manta(.link))
       }
+    }
+  }
+}
+
+private struct TaskControls: View {
+  @EnvironmentObject private var store: Store
+  let item: WorkItem
+  let goal: BotGoal
+  @State private var amendment = ""
+
+  private func control(_ label: String, _ action: String) -> some View {
+    Button(label) { store.attempt { try store.controlTask(item.id, action) } }
+      .mantaButtonStyle(.manta(.link))
+  }
+
+  var body: some View {
+    DeskNote(item.assignee(in: store.library) + " · 達成まで継続 · \(goal.rounds) 回目")
+    if !goal.progress.isEmpty && goal.state != .done { MessageBody(text: goal.progress) }
+    if !item.jobs.isEmpty {
+      VStack(spacing: 0) {
+        ForEach(item.jobs) { job in
+          Button { store.showJob(job) } label: {
+            HStack {
+              Text(job.project.name).lineLimit(1)
+              Spacer()
+              Text(job.status)
+              Image(systemName: "chevron.right")
+            }.frame(minHeight: 32).contentShape(Rectangle())
+          }.mantaButtonStyle(DeskRowStyle()).help(job.project.path)
+        }
+      }
+    }
+    if goal.state == .running || goal.state == .paused {
+      VStack(alignment: .leading, spacing: 12) {
+        HStack {
+          TextField("次の実行に追加する指示", text: $amendment)
+            .textFieldStyle(.plain).fieldBorder()
+          Button("追加指示") {
+            if store.attempt({ try store.controlTask(item.id, "append", instruction: amendment) }) {
+              amendment = ""
+            }
+          }.mantaButtonStyle(.manta(.secondary)).disabled(amendment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        HStack {
+          if goal.state == .running { control("一時停止", "pause") }
+          else { control("再開", "resume").disabled(goal.inFlight == true) }
+          control("中止", "cancel")
+        }
+      }
+    }
+    if goal.state == .done, let receipt = item.executions.last?.receipt, let result = receipt.response {
+      HistoryText(conversation: receipt.botID, id: result, label: "結果")
+    }
+    ForEach(item.executions.filter { !$0.delegations.isEmpty }) { step in
+      DelegationProgress(item: step)
+    }
+    DisclosureGroup("実行の詳細") {
+      VStack(alignment: .leading, spacing: 10) {
+        DeskNote(goal.choice.accountID + " · " + goal.choice.mode)
+        if let limit = goal.tokenLimit { DeskNote("\(goal.tokens) / \(limit) トークン") }
+        if let deadline = goal.deadline { DeskNote("期限 " + deadline.formatted()) }
+        ForEach(goal.instructions.indices, id: \.self) { i in DeskNote("追加指示　" + goal.instructions[i]) }
+        ForEach(item.executions) { step in
+          if let receipt = step.receipt, let result = receipt.response {
+            HistoryText(conversation: receipt.botID, id: result, label: receipt.createdAt.formatted())
+          }
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 }

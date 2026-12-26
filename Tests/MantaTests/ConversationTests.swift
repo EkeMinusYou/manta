@@ -121,8 +121,8 @@ struct ConversationTests {
     var bot = try #require(store.bot)
     bot.projectIDs = [project.id]
     #expect(store.saveBot(bot, adding: [project]))
-    #expect(!store.requestWork("新しい依頼", projectIDs: [project.id]))
-    #expect(try store.search("新しい依頼").isEmpty)
+    #expect(!store.requestWork("新規タスク", projectIDs: [project.id]))
+    #expect(try store.search("新規タスク").isEmpty)
     #expect(store.jobs.isEmpty && store.sourceMessageID == original)
   }
 

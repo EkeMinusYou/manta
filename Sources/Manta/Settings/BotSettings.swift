@@ -128,7 +128,7 @@ struct BotSettings: View {
     let available = store.projects + addedProjects.filter { !store.projects.contains($0) }
     return VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text("担当するフォルダ").font(display.ui(17, .bold))
+        Text("担当プロジェクト").font(display.ui(17, .bold))
           .accessibilityAddTraits(.isHeader)
         Spacer()
         Button {
@@ -137,7 +137,7 @@ struct BotSettings: View {
           Label("フォルダを追加…", systemImage: "plus")
         }.mantaButtonStyle(.manta(.secondary, width: 165))
       }
-      Text("この Bot のワーカーが作業するフォルダを選びます。複数選択できます。")
+      Text("この Bot に任せるフォルダを選びます。調査や資料作成には登録が不要です。")
         .foregroundStyle(Color.mantaMuted).padding(.top, 16).padding(.bottom, 24)
       if available.isEmpty {
         Text("登録済みのフォルダがありません。").foregroundStyle(Color.mantaMuted)
@@ -239,7 +239,7 @@ private struct ChoiceSettings: View {
             options: DropdownOption.permissions(for: account.provider, current: choice.mode))
         }
         if ["danger-full-access", "bypassPermissions"].contains(choice.mode) {
-          Label("確認せずに作業先の外も変更できます。", systemImage: "exclamationmark.triangle")
+          Label("確認せずにプロジェクトの外も変更できます。", systemImage: "exclamationmark.triangle")
             .foregroundStyle(Color.mantaWarning)
         }
       }

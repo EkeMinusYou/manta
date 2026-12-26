@@ -71,7 +71,7 @@ struct ChatControlTests {
     store.save()
     let restored = Store(home: root, executable: store.executable)
     restored.advanceGoals()
-    try await FlowTests().wait { restored.turns[id] == nil }
+    try await FlowTests().wait { restored.turns.isEmpty }
     let goal = try #require(restored.library.goals?[id])
     #expect(goal.state == .done, "\(goal.progress)")
     #expect(goal.rounds == 2)
@@ -145,12 +145,68 @@ struct ChatControlTests {
     store.draft = "/goal 動作確認"
     store.send()
     try await FlowTests().wait { !store.busy }
-    #expect(store.library.goals?[id]?.state == .paused)
+    try await FlowTests().wait { store.turns.isEmpty }
+    let key = try #require(store.library.goals?.keys.first)
+    #expect(store.library.goals?[key]?.state == .paused)
     store.advanceGoals()
     #expect(!store.busy)
     store.draft = "/goal cancel"
     store.send()
-    #expect(store.library.goals?[id]?.state == .cancelled)
+    #expect(store.library.goals?[key]?.state == .cancelled)
+  }
+
+  @Test func concurrentTasksDoNotOccupyOrCancelChat() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try fixture(root, #"""
+    if echo "$session" | grep -q resume; then exit 1; fi
+    prefix=$(printf '%s\n' "$prompt" | grep -Eo 'MANTA\[[A-Za-z0-9-]+\]' | head -1)
+    printf '%s\n' '{"method":"item/agentMessage/delta","params":{"itemId":"x","delta":"verified\n'"$prefix"'{\"goal\":\"complete\"}"}}'
+    """#)
+    let id = store.selected
+    store.library.sessions[id] = "main"
+    let bot = try #require(store.bot)
+    try store.startGoal("first", bot: bot)
+    #expect(!store.busy)
+    store.draft = "/goal second"
+    store.send()
+    #expect(store.turns.count == 2)
+    let first = try #require(store.workItems.first { $0.title == "first" })
+    let second = try #require(store.workItems.first { $0.title == "second" })
+    #expect(first.id != second.id)
+    try store.controlTask(first.id, "cancel")
+    try await FlowTests().wait { store.turns.isEmpty }
+    #expect(store.library.sessions[id] == "main")
+    #expect(store.workItem(first.id)?.status == "中止")
+    #expect(store.workItem(second.id)?.status == "完了")
+    #expect(store.visibleTasks.count == 2)
+    let restored = Store(home: root, executable: { _ in nil })
+    let round = try #require(restored.library.goals?[second.id]?.results.last)
+    #expect(restored.workItem(round)?.id == second.id)
+    #expect(restored.visibleTasks.count == 2)
+  }
+
+  @Test func interruptedExecutionRequiresReviewAndOldLinksResolve() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try fixture(root, "exit 1")
+    let bot = try #require(store.bot)
+    var goal = try BotGoal("task", choice: bot.main)
+    for title in ["a", "b"] {
+      let request = try store.record(bot.id, "user", title)
+      let reply = try store.record(bot.id, "assistant", "ok", requestID: request)
+      let message = try #require(try store.history(bot.id).message(reply))
+      goal.results.append(try store.keepResult(message, in: bot.id))
+    }
+    goal.inFlight = true
+    store.library.goals = [bot.id: goal]
+    store.save()
+    let restored = Store(home: root, executable: store.executable)
+    restored.advanceGoals()
+    #expect(restored.turns.isEmpty)
+    #expect(restored.visibleTasks.count == 1)
+    #expect(restored.workItem(goal.results[1])?.status == "一時停止")
+    #expect(restored.workItem(goal.results[0])?.executions.count == 2)
   }
 
   @Test func budgetsAndSuggestions() throws {

@@ -16,6 +16,13 @@ struct ResultSearch: Equatable {
     guard !self.term.isEmpty else { links = []; return }
     var targets: [Link] = []
     for item in items {
+      for step in item.executions {
+        if let saved = step.receipt {
+          for message in [saved.origin, saved.response, saved.reportID].compactMap({ $0 }) {
+            targets.append(Link(workID: item.id, conversation: saved.botID, message: message))
+          }
+        }
+      }
       if let receipt = item.receipt {
         for message in [receipt.origin, receipt.response, receipt.reportID].compactMap({ $0 }) {
           targets.append(Link(workID: item.id, conversation: receipt.botID, message: message))

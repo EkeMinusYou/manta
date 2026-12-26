@@ -6,13 +6,15 @@ struct ApprovalPanel: View {
   @EnvironmentObject private var store: Store
   let item: Approval
   @State private var details = false
+  @State private var reviewing = false
 
-  private var job: Job? { item.proposal ?? store.jobs.first { $0.id == item.jobID } }
+  private var job: Job? { item.proposal ?? store.library.jobs.first { $0.id == item.jobID } }
 
   private var context: String {
-    let choice = job?.choice ?? store.bot?.main
+    let owner = store.library.conversation(item.botID)
+    let choice = job?.choice ?? owner?.main
     let account = store.accounts.first { $0.id == choice?.accountID }
-    return [job?.project.name ?? store.bot?.name, account?.label, choice?.model, choice?.mode]
+    return [job?.project.name ?? owner?.name, account?.label, choice?.model, choice?.mode]
       .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  ")
   }
 
@@ -24,7 +26,12 @@ struct ApprovalPanel: View {
         .frame(maxWidth: layout.columnWidth)
     case .handoff(let handoff):
       HandoffPanel(approval: item, handoff: handoff)
-    case .worker, .permission:
+    case .worker:
+      regularApproval
+        .mantaSheet(isPresented: $reviewing) {
+          TaskProposalEditor(first: item).environmentObject(store).presentationSizing(.fitted)
+        }
+    case .permission:
       regularApproval
     }
   }
@@ -35,7 +42,7 @@ struct ApprovalPanel: View {
     let maxHeight: CGFloat = compact ? 76 : 100
     let summary = item.proposal?.prompt ?? commandText ?? item.detail
     let title =
-      item.proposal != nil ? "ワーカーに依頼しますか？" : (commandText == nil ? "実行内容を確認" : "コマンドの実行を確認")
+      item.proposal != nil ? "タスクを開始しますか？" : (commandText == nil ? "実行内容を確認" : "コマンドの実行を確認")
     VStack(alignment: .leading, spacing: compact ? 6 : 10) {
       HStack {
         HStack(spacing: 10) {
@@ -70,6 +77,9 @@ struct ApprovalPanel: View {
       .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 8))
       .padding(.top, compact ? 2 : 8)
       HStack {
+        if item.proposal != nil {
+          Button("内容を編集") { reviewing = true }.mantaButtonStyle(.manta(.link))
+        }
         Button("詳細") { details = true }.mantaButtonStyle(.manta(.link))
           .mantaPopover(isPresented: $details) {
             ScrollView {
@@ -126,7 +136,7 @@ extension Approval {
   }
 
   var primaryAnswer: Int? {
-    options.firstIndex(of: proposal == nil ? "今回のみ許可" : "ワーカーを開始")
+    options.firstIndex(of: proposal == nil ? "今回のみ許可" : "タスク開始")
   }
 
   var answerOptions: [DropdownOption<Int?>] {

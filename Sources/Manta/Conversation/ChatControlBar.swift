@@ -39,31 +39,6 @@ struct ChatControlBar: View {
 
   var body: some View {
     Group {
-      if let goal = store.library.goals?[id] {
-        HStack {
-          Image(systemName: "target").foregroundStyle(display.accent.ink)
-          Text(goal.waiting == nil || goal.state != .running ? "\(goal.state.rawValue) · \(goal.rounds)回目" : "依頼結果待ち").fixedSize()
-          Text(verbatim: goal.task).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            .help(goal.task + "\n" + goal.progress
-              + (goal.deadline.map { "\n期限 " + $0.formatted() } ?? "")
-              + (goal.tokenLimit.map { "\n\(goal.tokens) / \($0) トークン" } ?? ""))
-          if let key = goal.results.last {
-            Button("結果") { store.navigate(.request(key)) }.mantaButtonStyle(.manta(.link))
-          }
-          if goal.state == .running || goal.state == .paused {
-            if goal.state == .running { action("一時停止", "/goal", "pause") }
-            else { action("再開", "/goal", "resume").disabled(store.busy) }
-            action("中止", "/goal", "cancel")
-          } else {
-            Button { store.library.goals?[id] = nil; store.save() } label: {
-              Image(systemName: "xmark")
-            }.mantaButtonStyle(PanelButton()).help("目標を閉じる")
-          }
-        }
-        if goal.state == .paused && !goal.progress.isEmpty {
-          Text(verbatim: goal.progress).lineLimit(2).foregroundStyle(Color.mantaMuted)
-        }
-      }
       if let plan = store.library.plans?[id] {
         HStack {
           Button("計画を確認") { store.showMessage(in: id, id: plan.message) }.mantaButtonStyle(.manta(.link))

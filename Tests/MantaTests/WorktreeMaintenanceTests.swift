@@ -89,7 +89,7 @@ struct WorktreeMaintenanceTests {
     #expect(fixture.exists(waiting))
     #expect(
       store.worktreeCleanupRows.first { $0.id == waiting.id }?.outcome
-        == .kept("作業先またはアカウントの許可を確認できません。"))
+        == .kept("プロジェクトまたはアカウントの許可を確認できません。"))
   }
 
   @Test func sharedNestedFoldersStayAndCannotBeRegisteredDuringRemoval() async throws {
@@ -109,7 +109,7 @@ struct WorktreeMaintenanceTests {
     await store.previewWorktreeCleanup(now: fixture.now)
     #expect(
       store.worktreeCleanupRows.first { $0.id == job.id }?.outcome
-        == .kept("別の作業先またはワーカーが参照しています。"))
+        == .kept("別のプロジェクトまたはワーカーが参照しています。"))
     await store.cleanWorktrees(confirmedIDs: [job.id], now: fixture.now)
     #expect(fixture.exists(job))
   }

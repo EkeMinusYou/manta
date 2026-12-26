@@ -27,7 +27,7 @@ struct Profile: View {
 
   var body: some View {
     let schedules = scheduler.automations.filter { $0.botID == bot.id && $0.nextRunAt != nil }
-    let items = store.workItems.compactMap { $0.assigned(to: bot.id) }
+    let items = store.visibleTasks.compactMap { $0.assigned(to: bot.id) }
     let active = items.filter(\.active)
     DeskScroll {
       HStack(spacing: 14) {
@@ -53,7 +53,7 @@ struct Profile: View {
       HStack {
         DeskTitle("担当する仕事", size: 18)
         Spacer()
-        Button("新しい依頼") { store.sheet = .work }.mantaButtonStyle(.manta(.link))
+        Button("新規タスク") { store.sheet = .work }.mantaButtonStyle(.manta(.link))
         Button("予約を追加") { store.editSchedule(botID: bot.id) }.mantaButtonStyle(.manta(.link))
       }
       if schedules.isEmpty && active.isEmpty { DeskNote("進行中の仕事や予約はありません。") }
@@ -68,7 +68,7 @@ struct Profile: View {
         VStack(spacing: 0) {
           ForEach(past.prefix(5)) { item in WorkRow(item: item) }
         }
-        Button("すべての依頼と結果を見る") {
+        Button("すべてのタスクを見る") {
           store.navigate(.requests)
         }.mantaButtonStyle(.manta(.link))
       }
@@ -109,7 +109,7 @@ struct ProfileNotes: View {
       }
       Hairline()
       DeskTitle("使える範囲", size: 18)
-      DeskLabel("作業先")
+      DeskLabel("プロジェクト")
       let projects = store.projects(for: bot.id)
       if projects.isEmpty { DeskNote("未設定") }
       ForEach(projects) { project in

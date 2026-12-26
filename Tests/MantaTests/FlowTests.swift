@@ -123,6 +123,7 @@ struct FlowTests {
     }
     restored.answer(try #require(restored.approvals.first(where: { $0.jobID == two })), 0)
     try await wait { restored.turns.isEmpty }
+    #expect(restored.messages.filter { $0.requestID == request.id && $0.role == "system" }.count == 1)
     #expect(restored.jobs.first { $0.id == one }?.status == "中断")
     #expect(restored.jobs.first { $0.id == two }?.status == "完了")
     #expect(restored.jobs.first { $0.id == two }?.originMessageID == request.id)

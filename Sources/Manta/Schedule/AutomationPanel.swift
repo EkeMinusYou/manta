@@ -169,7 +169,7 @@ struct AutomationPanel: View {
         .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
       if expanded == run.id {
         MessageBody(text: run.result ?? "実行中")
-        Button("依頼と結果で開く") { store.navigate(.request(run.workID)) }.mantaButtonStyle(.manta(.link))
+        Button("タスクを開く") { store.navigate(.request(run.workID)) }.mantaButtonStyle(.manta(.link))
       } else {
         Text(run.result ?? "実行中").lineLimit(2).foregroundStyle(Color.mantaMuted)
       }

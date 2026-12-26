@@ -63,7 +63,7 @@ private struct MantaWindow: View {
         switch sheet {
         case .newBot: NewBotView()
         case .search: TimelineSearch(saved: store.historyIndex)
-        case .work: WorkRequest(request: store.workDrafts[store.selected] ?? "")
+        case .work: WorkRequest(request: store.workDrafts[store.selected] ?? (store.reply == nil ? store.draft : ""))
         case .schedule:
           if let entry = store.editingSchedule {
             AutomationEditor(value: entry, scheduler: store.scheduler)
@@ -91,7 +91,7 @@ private struct MantaCommands: Commands {
 
   var body: some Commands {
     CommandGroup(after: .newItem) {
-      Button("ワーカーに依頼…") { store.sheet = .work }
+      Button("新規タスク…") { store.sheet = .work }
         .keyboardShortcut("n", modifiers: [.command, .shift])
         .disabled(store.sheet != nil || store.showsSettings)
       Button("仕事を予約…") { store.editSchedule() }

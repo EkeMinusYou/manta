@@ -37,6 +37,7 @@ extension Job {
 
 extension Turn {
   var requestKey: String? {
+    if let roundID { return roundID }
     if let assignment { return assignment.workID }
     if let scheduled { return "run/" + scheduled }
     return requestID.map { WorkItem.key(botID, $0) }
@@ -50,6 +51,12 @@ struct WorkItem: Identifiable {
   var receipt: WorkReceipt?
   var jobs: [Job] = []
   var approvals: [Approval] = []
+  var goal: BotGoal?
+  var executions: [WorkItem] = []
+  var stopping = false
+  var needsAttention: Bool {
+    !approvals.isEmpty || ["失敗", "一部未実行", "未実行", "一時停止", "中断", "一部失敗"].contains(status)
+  }
 
   static func key(_ conversation: String, _ origin: String) -> String {
     "message/" + conversation + "/" + origin
@@ -57,19 +64,20 @@ struct WorkItem: Identifiable {
 
   func relates(to item: InboxItem) -> Bool {
     guard !item.references.isEmpty else { return false }
+    if executions.contains(where: { $0.relates(to: item) }) { return true }
     if let links = receipt?.references, !item.references.isDisjoint(with: links) { return true }
     let fields = [run?.prompt, run?.result].compactMap { $0 } + jobs.map(\.prompt)
     return fields.contains { field in !InboxItem.pullLinks(in: field).isDisjoint(with: item.references) }
   }
 
   var startedAt: Date? {
-    run?.startedAt ?? receipt?.createdAt ?? jobs.compactMap(\.startedAt).min()
+    goal?.created ?? run?.startedAt ?? receipt?.createdAt ?? jobs.compactMap(\.startedAt).min()
   }
   var title: String {
-    run?.name ?? receipt?.title ?? jobs.last?.prompt ?? approvals.first?.proposal?.prompt
+    goal?.task ?? run?.name ?? receipt?.title ?? jobs.last?.prompt ?? approvals.first?.proposal?.prompt
       ?? approvals.first?.detail ?? "依頼"
   }
-  var delegations: [Delegation] { receipt?.delegations ?? [] }
+  var delegations: [Delegation] { executions.isEmpty ? receipt?.delegations ?? [] : executions.flatMap(\.delegations) }
   func delegationID(for approval: Approval) -> String? {
     if let id = approval.delegation?.id ?? approval.proposal?.delegationID { return id }
     if let job = approval.jobID { return jobs.first(where: { $0.id == job })?.delegationID }
@@ -82,6 +90,8 @@ struct WorkItem: Identifiable {
     guard !entries.isEmpty else { return nil }
     let ids = Set(entries.map(\.id))
     var item = self
+    item.executions = []
+    item.goal = nil
     item.receipt?.delegations = entries
     item.receipt?.unstartedCount = nil
     item.receipt?.outcome = .combined(entries.compactMap(\.outcome))
@@ -91,7 +101,13 @@ struct WorkItem: Identifiable {
   }
 
   var status: String {
+    if stopping { return "中止中" }
     if !approvals.isEmpty || jobs.contains(where: { $0.status == "承認待ち" }) { return "承認待ち" }
+    if let goal {
+      if goal.state == .done { return "完了" }
+      if goal.state == .running && goal.inFlight != true && goal.waiting == nil { return "順番待ち" }
+      return goal.state.rawValue
+    }
     if active { return "実行中" }
     if let run { return run.outcome?.rawValue ?? "終了" }
     if receipt?.outcome == .notStarted,
@@ -107,16 +123,20 @@ struct WorkItem: Identifiable {
     return results.isEmpty ? "終了" : WorkOutcome.combined(results).rawValue
   }
   var active: Bool {
-    delegations.contains { $0.outcome == nil } ||
+    stopping || goal?.state == .running || delegations.contains { $0.outcome == nil } ||
       !approvals.isEmpty || jobs.contains(where: \.active) || run.map { $0.finishedAt == nil } == true
   }
   var source: (conversation: String, message: String)? {
+    if let goal, let origin = goal.returnMessage, let owner = goal.returnBot { return (owner, origin) }
+    if let goal, let origin = goal.origin, let owner = goal.owner { return (owner, origin) }
     if let run, let message = run.originMessageID { return (run.botID, message) }
     if let receipt { return (receipt.botID, receipt.origin) }
+    if let job = jobs.last, let chat = job.chatOrigin, let owner = job.chatBotID { return (owner, chat) }
     if let job = jobs.last, let origin = job.originMessageID { return (job.botID, origin) }
     return nil
   }
   var ownerID: String? {
+    if let owner = goal?.owner { return owner }
     if !delegations.isEmpty { return receipt?.botID }
     return run?.botID ?? jobs.last?.botID ?? approvals.first?.proposal?.botID ?? receipt?.botID
       ?? approvals.first?.botID
@@ -128,6 +148,7 @@ struct WorkItem: Identifiable {
     return (accounts + delegations.map(\.choice)).map(\.accountID).filter { !$0.isEmpty && seen.insert($0).inserted }
   }
   func assignee(in library: Library) -> String {
+    if let author = goal?.author { return author }
     if let receipt, !delegations.isEmpty {
       var seen = Set<String>()
       let names = delegations.filter { seen.insert($0.botID).inserted }.map(\.name)
@@ -166,17 +187,53 @@ struct WorkItem: Identifiable {
 }
 
 extension Store {
-  var workItems: [WorkItem] {
+  var executionItems: [WorkItem] {
     WorkItem.collect(jobs: library.jobs, runs: scheduler.runs,
                      receipts: library.receipts ?? [], approvals: pending)
   }
 
-  func workItem(_ key: String) -> WorkItem? { workItems.first { $0.id == key } }
+  func executionItem(_ key: String) -> WorkItem? { executionItems.first { $0.id == key } }
+
+  var workItems: [WorkItem] {
+    let raw = executionItems
+    var index = Dictionary(uniqueKeysWithValues: raw.map { ($0.id, $0) })
+    var tasks = [WorkItem]()
+    for (key, var goal) in library.goals ?? [:] {
+      let owner = goal.owner ?? key
+      goal.owner = owner
+      let parts = goal.results.compactMap { id -> WorkItem? in
+        guard let item = index[id], item.receipt?.botID == owner || item.ownerID == owner else { return nil }
+        return index.removeValue(forKey: id)
+      }
+      if goal.origin == nil { goal.origin = parts.first?.receipt?.origin }
+      if goal.created == nil { goal.created = parts.first?.startedAt }
+      var task = WorkItem(id: key, receipt: parts.first?.receipt, jobs: parts.flatMap(\.jobs),
+                          approvals: parts.flatMap(\.approvals), goal: goal, executions: parts)
+      task.stopping = goal.state == .cancelled && (turns[goal.executionKey(key)] != nil || parts.contains(where: \.active))
+      tasks.append(task)
+    }
+    let visible = raw.filter { index[$0.id] != nil }
+    return (tasks + visible).sorted {
+      ($0.startedAt ?? .distantPast, $0.id) > ($1.startedAt ?? .distantPast, $1.id)
+    }
+  }
+
+  var visibleTasks: [WorkItem] {
+    workItems.filter { item in
+      item.goal != nil || item.run != nil || !item.jobs.isEmpty || item.approvals.isEmpty ||
+        item.approvals.contains { $0.turnKey != nil } ||
+        item.delegations.contains { $0.state != .proposed }
+    }
+  }
+
+  func workItem(_ key: String) -> WorkItem? {
+    workItems.first { $0.id == key || $0.goal?.results.contains(key) == true } ?? executionItem(key)
+  }
 
   @discardableResult
   func keepResult(
     _ message: Message, in id: String, title: String? = nil,
-    outcome: WorkOutcome? = .completed, unstartedCount: Int = 0, delegations: [Delegation] = []
+    keyOverride: String? = nil, outcome: WorkOutcome? = .completed, unstartedCount: Int = 0, delegations: [Delegation] = []
   ) throws -> String {
     guard let bot = library.conversation(id), message.role == "assistant",
           let original = message.requestID,
@@ -184,7 +241,7 @@ extension Store {
           prompt.role == "user", let saved = try history(id).message(message.id),
           saved.requestID == original, saved.role == "assistant", saved.text == message.text
     else { throw MantaError("元の依頼と回答を確認できませんでした。") }
-    let key = WorkItem.key(id, original)
+    let key = keyOverride ?? WorkItem.key(id, original)
     let author = try history(id).author(of: saved.id)
     let label = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let receipt = WorkReceipt(

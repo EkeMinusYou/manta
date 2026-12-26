@@ -164,7 +164,7 @@ struct ScheduleDetails: View {
           ScheduleOwner(entry: entry)
         }
       } else {
-        DeskNote("この予約は削除されました。実行履歴は「依頼と結果」からも開けます。")
+        DeskNote("この予約は削除されました。実行履歴は「タスク」からも開けます。")
       }
       Hairline()
       DeskTitle("実行履歴", size: 18)
@@ -219,7 +219,7 @@ struct ScheduleOwner: View {
           store.showMessage(in: source.conversation, id: source.message)
         }.mantaButtonStyle(.manta(.link))
       }
-      DeskLabel("作業先")
+      DeskLabel("プロジェクト")
       Text(entry.project?.path ?? "Bot の会話").textSelection(.enabled).lineSpacing(4)
       Hairline()
       DeskNote("担当の変更は次回から適用します。前の担当の記憶や会話は渡しません。")

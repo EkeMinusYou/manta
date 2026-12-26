@@ -62,7 +62,7 @@ private struct DelegatedBotRow: View {
           store.showApproval(approval)
         } else if let message = entry.problemID ?? entry.resultID ?? entry.requestID {
           store.showMessage(in: entry.botID, id: message)
-        } else if let receipt = store.workItem(workID)?.receipt {
+        } else if let receipt = store.executionItem(workID)?.receipt {
           store.showMessage(in: receipt.botID, id: receipt.origin)
         }
       }

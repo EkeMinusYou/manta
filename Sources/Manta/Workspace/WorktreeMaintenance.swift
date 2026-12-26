@@ -272,7 +272,7 @@ extension Store {
     guard worktreeCleanupPolicy.isDue(finishedAt, now: now) else { return "保持期間内です。" }
     guard projects(for: job.botID).contains(job.project),
       (try? library.account(job.choice, for: job.botID, home: home)) != nil
-    else { return "作業先またはアカウントの許可を確認できません。" }
+    else { return "プロジェクトまたはアカウントの許可を確認できません。" }
     if library.jobs.filter({ $0.id == job.id }).count != 1
       || projects.contains(where: { lock.contains($0.path) })
       || library.jobs.contains(where: { other in
@@ -280,7 +280,7 @@ extension Store {
           && (lock.contains(other.project.path) || other.path.map(lock.contains) == true)
       })
     {
-      return "別の作業先またはワーカーが参照しています。"
+      return "別のプロジェクトまたはワーカーが参照しています。"
     }
     return nil
   }

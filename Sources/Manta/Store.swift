@@ -21,6 +21,7 @@ final class Store: ObservableObject {
   @Published private var previewWidth: DisplayPreferences.Width?
   var readingWidth: DisplayPreferences.Width { previewWidth ?? appearance.width }
   @Published var page = DeskPage.conversation
+  @Published var taskFilter = TaskFilter.all
   @Published var scheduledOnly = false
   @Published var requestFilter = ""
   var requestAnchor: String?
@@ -297,7 +298,7 @@ final class Store: ObservableObject {
           && (!assigned.contains(lock.job.project.id)
             || !updated.allowed.contains(lock.job.choice.accountID)))
     {
-      error = "worktree の整理が終わってから Bot の作業先を変更してください。"
+      error = "worktree の整理が終わってから Bot のプロジェクトを変更してください。"
       return false
     }
     for project in projects where assigned.contains(project.id) && !candidate.projects.contains(project) {
@@ -306,13 +307,13 @@ final class Store: ObservableObject {
         project.path.hasPrefix("/"), Project(folder: folder) == project,
         (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
       else {
-        error = "作業先のフォルダを開けません。確認して選び直してください。\n" + project.path
+        error = "プロジェクトのフォルダを開けません。確認して選び直してください。\n" + project.path
         return false
       }
       candidate.projects.append(project)
     }
     guard assigned.isSubset(of: Set(candidate.projects.map(\.id))) else {
-      error = "担当するフォルダは登録済みの作業先から選んでください。"
+      error = "担当するフォルダは登録済みのプロジェクトから選んでください。"
       return false
     }
     let old = bots[index]
@@ -323,9 +324,12 @@ final class Store: ObservableObject {
     if restart {
       candidate.sessions.removeValue(forKey: old.id)
       candidate.summaries?[old.id] = nil
-      if candidate.goals?[old.id]?.state == .running {
-        candidate.goals?[old.id]?.state = .paused
-        candidate.goals?[old.id]?.progress = "Bot の設定が変わりました。"
+      for (key, goal) in candidate.goals ?? [:] where (goal.owner ?? key) == old.id {
+        candidate.goals?[key]?.session = nil
+        if goal.state == .running {
+          candidate.goals?[key]?.state = .paused
+          candidate.goals?[key]?.progress = "Bot の設定が変わりました。"
+        }
       }
     }
     guard saveSettings(candidate) else { return false }
@@ -352,7 +356,7 @@ final class Store: ObservableObject {
     for item in pending where item.delegation?.botID == id {
       declineDelegation(item.id, outcome: .notStarted)
     }
-    for turn in turns.values where turn.botID == id && turn.assignment != nil {
+    for turn in turns.values where turn.botID == id && (turn.assignment != nil || turn.goalID != nil) {
       cancel(turn.executionKey)
     }
   }
@@ -399,7 +403,7 @@ final class Store: ObservableObject {
   func addProject(_ url: URL) -> Bool {
     let project = Project(folder: url)
     guard profiles?.manages(project) != true else {
-      error = "Manta のデータフォルダは作業先に指定できません。"
+      error = "Manta のデータフォルダはプロジェクトに指定できません。"
       return false
     }
     if worktreeCleanupLock?.contains(project.path) == true {

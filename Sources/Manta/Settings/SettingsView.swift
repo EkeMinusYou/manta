@@ -30,7 +30,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 enum BotSettingsTab: String, CaseIterable {
   case basics = "基本"
   case agents = "会話とワーカー"
-  case projects = "作業先"
+  case projects = "プロジェクト"
 }
 
 struct SettingsView: View {
@@ -367,11 +367,11 @@ private struct ProjectSettings: View {
       }
       .mantaButtonStyle(.manta(.secondary, width: 165))
     }
-    Text("担当するフォルダは左の Bot を選び、「作業先」で指定します。")
+    Text("担当するフォルダは左の Bot を選び、「プロジェクト」で指定します。")
       .lineSpacing(4).foregroundStyle(Color.mantaMuted).padding(.vertical, 22)
     Hairline()
     if store.projects.isEmpty {
-      Text("作業先はまだ登録されていません。")
+      Text("プロジェクトはまだ登録されていません。")
         .foregroundStyle(Color.mantaMuted).padding(.vertical, 22)
     }
     ForEach(store.projects) { project in
@@ -404,7 +404,7 @@ private struct ProjectSettings: View {
         Button("登録解除", role: .destructive) { store.removeProject(project) }
         Button("キャンセル", role: .cancel) {}
       } message: { project in
-        Text("「\(project.name)」のファイルは残ります。この作業先への依頼や予約は実行できなくなります。")
+        Text("「\(project.name)」のファイルは残ります。このプロジェクトへの依頼や予約は実行できなくなります。")
       }
   }
 }
