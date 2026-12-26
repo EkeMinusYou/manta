@@ -6,6 +6,9 @@ struct MantaError: LocalizedError {
 }
 
 struct Library: Codable {
+  var goals: [String: BotGoal]?
+  var plans: [String: ChatNote]?
+  var summaries: [String: ChatNote]?
   var resources: ResourcePreferences?
   var bots: [Bot] = []
   var accounts: [Account] = []

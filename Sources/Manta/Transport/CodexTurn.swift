@@ -60,6 +60,10 @@ final class CodexTurn {
     }
 
     private func receive(_ message: WireObject) throws {
+        if let id = message["id"] as? String, id.hasPrefix("steer/"), message["method"] == nil {
+            emit(.steerResponse(id, message["error"] == nil && dict(message["result"])["turnId"] as? String == turnID))
+            return
+        }
         if try authentication?.receive(message, wire: wire) == true { return }
         let method = str(message["method"])
         let params = dict(message["params"])
@@ -106,6 +110,17 @@ final class CodexTurn {
     private func recordTurnID(_ turnID: String) {
         guard !turnID.isEmpty else { return }
         self.turnID = turnID
+        emit(.steerReady { [weak wire, threadID, emit] id, text in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    guard let wire else { throw CancellationError() }
+                    try wire.write(["id": id, "method": "turn/steer", "params": [
+                        "threadId": threadID, "expectedTurnId": turnID,
+                        "input": [["type": "text", "text": text, "text_elements": []] as WireObject]
+                    ] as WireObject])
+                } catch { emit(.steerResponse(id, false)) }
+            }
+        })
         wire.cancelWith(["id": Int32.max, "method": "turn/interrupt", "params": ["threadId": threadID, "turnId": turnID]])
     }
 

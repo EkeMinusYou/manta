@@ -48,6 +48,8 @@ final class Store: ObservableObject {
   @Published var pending = [Approval]()
   @Published var composerFocusRequest = 0
   @Published var draft = ""
+  @Published var chatMetrics: [String: UsageTokens] = [:]
+  @Published var commandInfo: [String: String] = [:]
   @Published var outbox: [String: [OutgoingChat]] = [:]
   @Published var draftImages: [ChatImage] = []
   @Published var reply: MessageReply?
@@ -318,8 +320,16 @@ final class Store: ObservableObject {
     let restart = accountChanged || old.name != updated.name || old.role != updated.role
       || Set(old.projectIDs) != assigned
     candidate.bots[index] = updated
-    if restart { candidate.sessions.removeValue(forKey: old.id) }
+    if restart {
+      candidate.sessions.removeValue(forKey: old.id)
+      candidate.summaries?[old.id] = nil
+      if candidate.goals?[old.id]?.state == .running {
+        candidate.goals?[old.id]?.state = .paused
+        candidate.goals?[old.id]?.progress = "Bot の設定が変わりました。"
+      }
+    }
     guard saveSettings(candidate) else { return false }
+    if restart { chatMetrics[old.id] = nil; commandInfo[old.id] = nil }
     pauseInvalidSchedules(previous: old)
     for item in pending where item.botID == old.id || item.proposal?.botID == old.id {
       if let proposal = item.proposal,
@@ -565,6 +575,7 @@ final class Store: ObservableObject {
   }
   func tick() {
     guard readable else { return }
+    advanceGoals()
     tickWorktreeCleanup()
     scheduler.tick(
       bots: bots, canRun: { self.turns[$0] == nil },

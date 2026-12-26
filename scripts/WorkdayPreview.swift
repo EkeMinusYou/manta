@@ -36,6 +36,15 @@ extension Preview {
     store.library.projects = [web, api]
     store.setChatChoice(personal.chatDefault)
     try screen("main-start", .chat)
+    let owner = store.mainBotID
+    var goal = try BotGoal("検索画面の修正と動作確認", choice: personal.chatDefault)
+    goal.rounds = 2
+    store.library.goals = [owner: goal]
+    try screen("goal", .chat)
+    store.draft = "/"
+    try screen("commands", .chat)
+    store.draft = ""
+    store.library.goals = nil
     try render(ComposerActions(canDelegate: true) { _ in }, store, "desk-add-main", 208, 138)
     try render(ComposerActions(canDelegate: false) { _ in }, store, "desk-add-bot", 208, 100, dark: true)
     try screen("ready", .dashboard)

@@ -2,6 +2,8 @@ import Foundation
 import Darwin
 
 enum AgentEvent {
+    case steerReady((String, String) -> Void)
+    case steerResponse(String, Bool)
     case text(String)
     case tool(String)
     case child(NativeChild)

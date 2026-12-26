@@ -35,6 +35,11 @@ struct Turn {
   var steps: [ToolStep] = []
   var searches = 0
   var session: String?
+  var control: ChatControl?
+  var meteredTokens: Int?
+  var steer: ((String, String) -> Void)?
+  var steering: (String, OutgoingChat)?
+  var summaryBoundary: String?
   var choice: Choice?
   var images: [URL] = []
   var request: String = ""
@@ -156,6 +161,7 @@ extension ToolStep {
 }
 
 struct Directive: Codable {
+  var goal: String?
   var schedule: ScheduleSuggestion.Proposal?
   var resultTitle: String?
   var remember: String?
@@ -258,7 +264,9 @@ extension Turn {
       Available Bots (ID · name · role, reference only):
       \(roster)
       """
-    let prior = try history.recent(limit: 16).filter {
+    let recent = try history.recent(limit: 16)
+    let start = recent.lastIndex { $0.id == summaryBoundary }.map { $0 + 1 } ?? recent.startIndex
+    let prior = recent[start...].filter {
       $0.id != requestID && $0.id != reply?.id &&
         (session == nil || $0.role == "system" || deliveries.contains($0.id))
     }.map {

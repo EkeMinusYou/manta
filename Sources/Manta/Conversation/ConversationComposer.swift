@@ -10,11 +10,11 @@ struct ConversationComposer: View {
   @State private var dismissedSkills = false
   let bot: Bot
 
-  private var matches: [SharedSkill] {
-    dismissedSkills ? [] : SharedSkill.matches(store.draft, in: suggestions)
+  private var matches: [ChatSuggestion] {
+    dismissedSkills ? [] : ChatSuggestion.matches(store.draft, account?.provider, suggestions)
   }
 
-  private func complete(_ skill: SharedSkill) {
+  private func complete(_ skill: ChatSuggestion) {
     guard bot.id == store.selected else { return }
     store.draft = "/" + skill.command + " "
     focused = true
@@ -22,11 +22,19 @@ struct ConversationComposer: View {
 
   private func skillKey(_ code: UInt16) -> Bool {
     let options = matches
-    guard !options.isEmpty else { return false }
+    guard !options.isEmpty else {
+      if code == 53 && store.busy { store.stop(); return true }
+      return false
+    }
     switch code {
     case 125: skillIndex = (skillIndex + 1) % options.count
     case 126: skillIndex = (skillIndex + options.count - 1) % options.count
-    case 48, 36, 76: complete(options[min(skillIndex, options.count - 1)])
+    case 48, 36, 76:
+      let option = options[min(skillIndex, options.count - 1)]
+      if code != 48 && store.draft == "/" + option.command && ["context", "compact"].contains(option.command) {
+        return false
+      }
+      complete(option)
     case 53: dismissedSkills = true
     default: return false
     }
@@ -43,12 +51,12 @@ struct ConversationComposer: View {
     let compact = layout.compactHeight
     let empty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && store.draftImages.isEmpty
-    let send: (Bool) -> Void = { interrupt in
+    let send: (Bool) -> Void = { queue in
       guard store.selected == bot.id,
         !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.draftImages.isEmpty
       else { return }
-      if isMainChat && account == nil { store.openConversationSettings() }
-      else { store.send(interrupt: interrupt) }
+      if isMainChat && account == nil && !store.draft.hasPrefix("/") { store.openConversationSettings() }
+      else { store.send(queue: queue) }
       focused = true
     }
     VStack(alignment: .leading, spacing: 12) {
@@ -71,6 +79,7 @@ struct ConversationComposer: View {
           .mantaButtonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
         }.fixedSize(horizontal: false, vertical: true)
       }
+      ChatControlBar(bot: bot)
       ChatAttachments()
       if !matches.isEmpty {
         SkillSuggestions(options: matches, index: skillIndex, select: complete)
@@ -125,9 +134,9 @@ struct ConversationComposer: View {
         }
         .mantaButtonStyle(.plain)
         .disabled(empty)
-        .accessibilityLabel(isMainChat && account == nil ? "アカウントを設定" : store.busy ? "送信待ちに追加" : "送信")
+        .accessibilityLabel(isMainChat && account == nil ? "アカウントを設定" : store.busy ? "追加指示または送信待ち" : "送信")
         .help(isMainChat && account == nil ? "送信するにはアカウントを設定してください"
-          : store.busy ? "Return で送信待ちに追加、⌘Return で応答を中断して送信、⇧Return で改行"
+          : store.busy ? "Return で追加指示（非対応時は送信待ち）、⌘Return で次の依頼、⇧Return で改行、Esc で中断"
           : "Return または ⌘Return で送信、⇧Return で改行")
       }
     }
@@ -147,15 +156,15 @@ struct ConversationComposer: View {
 
 private struct SkillSuggestions: View {
   @Environment(\.display) private var display
-  let options: [SharedSkill]
+  let options: [ChatSuggestion]
   let index: Int
-  let select: (SharedSkill) -> Void
+  let select: (ChatSuggestion) -> Void
 
   var body: some View {
     let current = min(index, options.count - 1)
     VStack(spacing: 3) {
       HStack {
-        Text("スキル  \(current + 1) / \(options.count)")
+        Text("コマンドとスキル  \(current + 1) / \(options.count)")
         Spacer()
         Text("↑↓ 選択　Tab 補完　Esc 閉じる").lineLimit(1)
       }.font(display.ui(12, .medium)).foregroundStyle(Color.mantaMuted).padding(.bottom, 4)
@@ -167,7 +176,7 @@ private struct SkillSuggestions: View {
                 HStack(spacing: 16) {
                   Text("/" + skill.command).font(display.ui(14, .semibold)).foregroundStyle(display.accent.ink)
                     .frame(width: 148, alignment: .leading)
-                  Text(skill.provider?.title ?? "共通").font(display.ui(11, .medium))
+                  Text(skill.group).font(display.ui(11, .medium))
                     .foregroundStyle(Color.mantaMuted).fixedSize()
                   Text(verbatim: skill.summary).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
                   Spacer(minLength: 0)

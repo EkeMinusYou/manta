@@ -64,13 +64,13 @@ struct AgentResources: Sendable, Equatable {
 
   func skills() -> [SharedSkill] {
     var files = Set<String>()
-    var names = Set<String>()
+    var names: Set<String> = ["goal", "plan", "context", "compact", "queue", "steer"]
     var result: [SharedSkill] = []
     for (index, folder) in ([shared] + roots.map { $0.0 }).enumerated() {
       for var skill in SharedSkill.discover(in: folder) where files.insert(skill.file.path).inserted {
         if index > 0 { skill.provider = account?.provider }
         if !names.insert(skill.name).inserted {
-          skill.alias = (account?.provider.command ?? "local") + ":" + skill.name
+          skill.alias = (index == 0 ? "shared" : account?.provider.command ?? "local") + ":" + skill.name
           if !names.insert(skill.command).inserted { continue }
         }
         result.append(skill)
