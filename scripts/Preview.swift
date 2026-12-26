@@ -696,6 +696,21 @@ enum Preview {
       ```
       """)
     let response = Message(date: Date(), role: "assistant", text: sample)
+    store.messages = [
+      Message(role: "assistant", text: "キャッシュ以外の使用量を確認しています。"),
+      Message(role: "assistant", text: """
+        最も容量が大きいのは生成物です。合計で **20 GB** あります。
+        ### 1. リポジトリと生成物
+        - **`~/src/studio`（26 GB）**＋ 作業領域（**2.3 GB**）
+          - `outputs/` に過去の書き出しデータが **20 GB** あります。元のデータが残っているか、先に確認してください。
+          - `.git/` には変更履歴が残っています。
+        - その他のプロジェクトは `~/src/atelier`（4 GB）と `~/src/notes`（2 GB）です。
+        ### 2. ワークツリー
+        削除する前に、未保存の変更がないか確認しましょう。
+        """),
+    ]
+    try render(ContentView(), store, "reading-wide", 1280, 890)
+    try render(ContentView(), store, "reading-compact", 860, 890, dark: true)
     store.messages = [request, response]
     try render(ContentView(), store, "code-conversation", 1280, 820)
     try render(ContentView(), store, "code-compact", 860, 600, dark: true)

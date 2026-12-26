@@ -41,6 +41,7 @@
 
 - `desk-today`、`desk-handoff`、`desk-requests`、`desk-result`、`desk-schedule`、`desk-profile` をそれぞれ `-compact` と比べる。予定、送信先、進行中の仕事、次の担当と実行時の担当が読めることを確認する。
 - `desk-proposal` と `desk-confirmed` は未登録と登録後の予約を区別する。`desk-no-services`、`desk-stale`、`desk-share` で未接続、取得失敗、送信前の確認を見る。
+- `reading-wide` と `reading-compact` で、パスが多い報告でも見出しと要点を追えるか、箇条書きの折り返しが各項目の本文に揃うかを見る。同じ依頼の連続投稿では名前とアイコンを一度だけ出し、時刻と返信・コピーは発言ごとに残す。
 - `syntax-light` と `syntax-dark` で、本文中のコード、構文の色、行間、コピーの位置を見比べる。色を外しても書体と背景で本文とコードを区別できるようにする。
 - `code-conversation` と `code-compact` で送信側と回答側の表示を比べる。`code-streaming` で閉じる前のコードブロック、`code-folded` で長い貼り付け、`code-large` で文字を拡大したときの長い行と単色の出力を確認する。
 - `desk-github-shared` は共通の GitHub App を設定した配布版。登録手順を経ずにインストール先を選び、ログインできることを確認する。

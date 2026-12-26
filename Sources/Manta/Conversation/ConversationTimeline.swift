@@ -64,7 +64,9 @@ struct ConversationTimeline: View {
               .foregroundStyle(Color.mantaMuted)
               .accessibilityAddTraits(.isHeader)
             }
-            row(message, showsTime: !newDay && !pause)
+            let continued = index > 0 && !newDay && !pause && store.sourceMessageID != message.id
+              && jobs[messages[index - 1].id] == nil && message.continuesAnswer(after: messages[index - 1])
+            row(message, showsTime: !newDay && !pause, continued: continued)
             if let suggestion = message.suggestion, let request = message.requestID {
               ScheduleSuggestionLink(conversation: bot.id, messageID: request, suggestion: suggestion)
             }
@@ -194,7 +196,7 @@ struct ConversationTimeline: View {
   }
 
   @ViewBuilder
-  private func row(_ message: Message, showsTime: Bool) -> some View {
+  private func row(_ message: Message, showsTime: Bool, continued: Bool) -> some View {
     VStack(alignment: .leading, spacing: 20) {
       switch message.role {
       case "user":
@@ -232,7 +234,7 @@ struct ConversationTimeline: View {
         .padding(.leading, 55)
         .frame(maxWidth: .infinity, alignment: .trailing)
       case "assistant":
-        assistantRow(message.text, time: showsTime ? message.date : nil, message: message)
+        assistantRow(message.text, time: showsTime ? message.date : nil, message: message, continued: continued)
       default:
         notice(message)
       }
@@ -338,12 +340,16 @@ struct ConversationTimeline: View {
     .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
   }
 
-  private func assistantRow(_ text: String, time: Date?, message: Message? = nil) -> some View {
+  private func assistantRow(_ text: String, time: Date?, message: Message? = nil, continued: Bool = false) -> some View {
     HStack(alignment: .top, spacing: 13) {
-      BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
-      VStack(alignment: .leading, spacing: 12) {
+      if !continued {
+        BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
+      }
+      VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 9) {
-          Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
+          if !continued {
+            Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
+          }
           if let time { timestamp(time) }
           if let message { actions(message) }
         }
@@ -361,7 +367,7 @@ struct ConversationTimeline: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-    }.padding(.trailing, 18)
+    }.padding(.leading, continued ? 45 : 0).padding(.trailing, 18)
   }
 
   private func timestamp(_ date: Date) -> some View {
@@ -411,5 +417,13 @@ struct UserMessageBubble: View {
     }
     .padding(.horizontal, 18).padding(.vertical, 17)
     .background(display.accent.bubble, in: RoundedRectangle(cornerRadius: 17))
+  }
+}
+
+
+extension Message {
+  func continuesAnswer(after prior: Message) -> Bool {
+    role == "assistant" && prior.role == role && prior.requestID == requestID
+      && sourceID == nil && prior.sourceID == nil && prior.suggestion == nil
   }
 }

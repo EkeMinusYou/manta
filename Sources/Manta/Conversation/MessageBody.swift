@@ -63,8 +63,9 @@ struct MessageBody: View {
       {
         flush()
         result.append(.heading(String(line[line.index(after: space)...])))
-      } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
-        lines.append("•  " + line.dropFirst(2))
+      } else if ["- ", "* ", "+ "].contains(String(trimmed.prefix(2))) {
+        let indent = line.prefix(while: { $0.isWhitespace })
+        lines.append(String(indent) + (indent.isEmpty ? "•  " : "◦  ") + String(trimmed.dropFirst(2)))
       } else {
         lines.append(line)
       }
@@ -101,7 +102,7 @@ struct MessageBody: View {
     let parsed = Self.blocks(text, preserveProse: sent, showsImages: attachmentDirectory != nil)
     let blocks = Self.blocksForDisplay(parsed, lineLimit: lineLimit)
     VStack(alignment: .leading, spacing: 11) {
-      ForEach(Array(blocks.enumerated()), id: \.offset) { _, part in
+      ForEach(Array(blocks.enumerated()), id: \.offset) { index, part in
         let (block, limit) = part
         switch block {
         case .image(let reference):
@@ -113,6 +114,7 @@ struct MessageBody: View {
         case .heading(let value):
           if chat {
             QuotableText(text: value, style: .heading, onQuote: onQuote)
+              .padding(.top, index == 0 ? 0 : CGFloat(display.fontSize) * 0.7)
           } else {
             inline(value).font(display.ui(16, .semibold))
           }

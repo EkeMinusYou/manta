@@ -45,10 +45,12 @@ struct QuotableText: NSViewRepresentable {
     let family = display.font.isEmpty ? display.appFont : display.font
     let size = CGFloat(
       style == .title ? 14 * Double(display.uiScale) / 100 : Double(display.fontSize))
+      * (style == .heading ? 1.18 : 1)
     let regular = customFont(family, size: size) ?? .systemFont(ofSize: size)
+    let codeSize = style == .code ? CGFloat(display.codeSize) : min(size * 0.92, CGFloat(display.codeSize))
     let mono =
-      customFont(display.codeFont, size: CGFloat(display.codeSize))
-      ?? .monospacedSystemFont(ofSize: CGFloat(display.codeSize), weight: .regular)
+      customFont(display.codeFont, size: codeSize)
+      ?? .monospacedSystemFont(ofSize: codeSize, weight: .regular)
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineSpacing =
       switch style {
@@ -93,7 +95,7 @@ struct QuotableText: NSViewRepresentable {
         .font: font, .paragraphStyle: paragraph, .foregroundColor: ink,
       ]
       if intent.contains(.code) {
-        attributes[.foregroundColor] = NSColor(Color.pair(0xAB2853, 0xFF9FBC))
+        attributes[.foregroundColor] = ink.withAlphaComponent(0.91)
         attributes[.backgroundColor] = InlineCodeLayoutManager.background
       }
       if intent.contains(.strikethrough) {
@@ -105,7 +107,56 @@ struct QuotableText: NSViewRepresentable {
       rendered.append(
         NSAttributedString(string: String(parsed[run.range].characters), attributes: attributes))
     }
+    if style == .body || style == .heading {
+      repairStrongEmphasis(rendered, source: text)
+      if style == .body { indentLists(rendered, paragraph: paragraph, font: regular) }
+    }
     return rendered
+  }
+
+  // CommonMark can leave paired delimiters around punctuation next to Japanese text.
+  private static let strong = try! NSRegularExpression(
+    pattern: #"(?<!\*)\*\*(?![\s*])[^*\r\n]+?(?<!\s)\*\*(?!\*)"#)
+
+  private static func repairStrongEmphasis(_ value: NSMutableAttributedString, source: String) {
+    guard source.contains("**"), !source.contains(#"\*"#), value.string.contains("**") else { return }
+    let matches = strong.matches(in: value.string, range: NSRange(location: 0, length: value.length))
+    for match in matches.reversed() {
+      let start = match.range.location
+      let end = NSMaxRange(match.range) - 2
+      guard [start, start + 1, end, end + 1].allSatisfy({
+        value.attribute(.backgroundColor, at: $0, effectiveRange: nil) == nil
+      }) else { continue }
+      let inner = NSRange(location: start + 2, length: end - start - 2)
+      value.enumerateAttribute(.font, in: inner) { attribute, range, _ in
+        if let font = attribute as? NSFont {
+          value.addAttribute(.font, value: NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask), range: range)
+        }
+      }
+      value.deleteCharacters(in: NSRange(location: end, length: 2))
+      value.deleteCharacters(in: NSRange(location: start, length: 2))
+    }
+  }
+
+  private static let list = try! NSRegularExpression(
+    pattern: #"(?m)^([ \t]*)([•◦]|[0-9]{1,5}[.)])[ \t]+"#)
+
+  private static func indentLists(_ value: NSMutableAttributedString, paragraph: NSParagraphStyle, font: NSFont) {
+    let string = value.string as NSString
+    let matches = list.matches(in: value.string, range: NSRange(location: 0, length: string.length))
+    for match in matches.reversed() {
+      let spaces = match.range(at: 1)
+      let marker = match.range(at: 2).location
+      guard value.attribute(.backgroundColor, at: marker, effectiveRange: nil) == nil else { continue }
+      let style = paragraph.mutableCopy() as! NSMutableParagraphStyle
+      let width = (string.substring(with: NSRange(location: marker, length: NSMaxRange(match.range) - marker))
+        as NSString).size(withAttributes: [.font: font]).width
+      style.firstLineHeadIndent = CGFloat(min(4, (spaces.length + 1) / 2)) * font.pointSize * 1.45
+      style.headIndent = style.firstLineHeadIndent + width
+      style.paragraphSpacing = font.pointSize * 0.22
+      value.addAttribute(.paragraphStyle, value: style, range: string.paragraphRange(for: match.range))
+      value.deleteCharacters(in: spaces)
+    }
   }
 
   private static let inlineCode = try? NSRegularExpression(
@@ -154,7 +205,7 @@ struct QuotableText: NSViewRepresentable {
 }
 
 private final class InlineCodeLayoutManager: NSLayoutManager {
-  static let background = NSColor(Color.pair(0xEFF1F3, 0x30383D))
+  static let background = NSColor(Color.pair(0xEEF1F2, 0x282E30))
 
   override func fillBackgroundRectArray(
     _ rects: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange, color: NSColor

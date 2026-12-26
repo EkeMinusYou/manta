@@ -194,3 +194,32 @@ struct QuotableTextTests {
         == "\"  値  \"")
   }
 }
+
+extension QuotableTextTests {
+  @Test func reportTypographyPreservesCodeAndAlignsWrappedItems() throws {
+    let source = "•  **`~/src/studio`（26 GB）**＋ 作業領域（**2 GB**）\n  ◦  `outputs/` の内訳"
+    let display = DisplayPreferences()
+    let body = QuotableText.attributedText(source, style: .body, display: display)
+    #expect(body.string == "•  ~/src/studio（26 GB）＋ 作業領域（2 GB）\n◦  outputs/ の内訳")
+    let child = (body.string as NSString).range(of: "◦").location
+    let top = try #require(body.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+    let sub = try #require(body.attribute(.paragraphStyle, at: child, effectiveRange: nil) as? NSParagraphStyle)
+    #expect(top.headIndent > top.firstLineHeadIndent)
+    #expect(sub.firstLineHeadIndent > top.firstLineHeadIndent)
+    #expect(sub.headIndent > sub.firstLineHeadIndent)
+    let title = QuotableText.attributedText("見出し", style: .heading, display: display)
+    let font = try #require(title.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+    #expect(font.pointSize > CGFloat(display.fontSize))
+    let code = QuotableText.attributedText("`**例**`", style: .body, display: display)
+    #expect(code.string == "**例**")
+    #expect(QuotableText.attributedText(source, style: .code, display: display).string == source)
+  }
+
+  @Test func groupsOnlyAdjacentAssistantUpdatesForTheSameRequest() {
+    let first = Message(role: "assistant", text: "進行中", requestID: "a")
+    let next = Message(role: "assistant", text: "完了", requestID: "a")
+    #expect(next.continuesAnswer(after: first))
+    #expect(!next.continuesAnswer(after: Message(role: "user", text: "質問", requestID: "a")))
+    #expect(!next.continuesAnswer(after: Message(role: "assistant", text: "別件", requestID: "b")))
+  }
+}
