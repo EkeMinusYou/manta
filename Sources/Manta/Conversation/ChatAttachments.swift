@@ -85,19 +85,13 @@ extension Store {
   }
 }
 
-struct AttachImageButton: View {
-  @EnvironmentObject private var store: Store
-  var body: some View {
-    Button {
-      let panel = NSOpenPanel()
-      panel.allowedContentTypes = [.image]
-      panel.allowsMultipleSelection = true
-      let bot = store.selected
-      if panel.runModal() == .OK, bot == store.selected { store.attachFiles(panel.urls) }
-    } label: {
-      Image(systemName: "paperclip").font(.system(size: 16)).frame(width: 28, height: 36)
-    }.buttonStyle(.plain).foregroundStyle(Color.mantaMuted)
-      .help("画像を添付（Ctrl+V または ⌘V で貼り付け）").accessibilityLabel("画像を添付")
+extension Store {
+  func chooseChatImages() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.image]
+    panel.allowsMultipleSelection = true
+    let bot = selected
+    if panel.runModal() == .OK, bot == selected { attachFiles(panel.urls) }
   }
 }
 

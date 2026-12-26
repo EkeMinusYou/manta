@@ -250,24 +250,8 @@ struct ContentView: View {
         DeskBackButton()
       }
       if let bot = store.bot {
-        Button {
-          store.navigate(.profile, botID: bot.id)
-        } label: {
-          HStack(spacing: 10) {
-            if showSidebar || !compact {
-              BotAvatar(size: 36, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-              HStack(spacing: 5) {
-                Text(bot.name).font(display.ui(16, .bold)).truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.caption).foregroundStyle(Color.mantaMuted)
-              }
-              Text(store.accounts.first { $0.id == bot.main.accountID }?.label ?? "アカウント未設定")
-                .font(display.ui(11)).foregroundStyle(Color.mantaMuted).truncationMode(.middle)
-            }.lineLimit(1)
-          }.contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).help("\(bot.name) の概要を開く")
+        ChatBotIdentity(bot: bot, showAvatar: showSidebar || !compact)
+          .id(bot.id)
       }
       Spacer(minLength: 4)
       Group {

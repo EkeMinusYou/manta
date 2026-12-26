@@ -36,6 +36,8 @@ extension Preview {
     store.library.projects = [web, api]
     store.setChatChoice(personal.chatDefault)
     try screen("main-start", .chat)
+    try render(ComposerActions(canDelegate: true) { _ in }, store, "desk-add-main", 208, 138)
+    try render(ComposerActions(canDelegate: false) { _ in }, store, "desk-add-bot", 208, 100, dark: true)
     try screen("ready", .dashboard)
     try render(ContentView(), store, "desk-ready-wide", 1920, 1080, dark: true)
     let now = Date()

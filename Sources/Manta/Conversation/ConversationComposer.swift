@@ -71,30 +71,14 @@ struct ConversationComposer: View {
           .buttonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
         }.fixedSize(horizontal: false, vertical: true)
       }
-      if isMainChat {
-        HStack(spacing: 8) {
-          Button { store.openConversationSettings() } label: {
-            Label(account?.label ?? "アカウントを設定",
-                  systemImage: account == nil ? "person.crop.circle.badge.plus" : "gearshape")
-              .lineLimit(1).truncationMode(.middle)
-          }.buttonStyle(.manta(.link)).help("この Bot の設定を開く")
-          Spacer(minLength: 0)
-          Button { store.sheet = .work } label: {
-            Label("ワーカーに依頼", systemImage: "square.stack.3d.up")
-              .labelStyle(.iconOnly)
-          }.buttonStyle(.manta(.link)).help("ワーカーに依頼")
-          Button { store.sheet = .delegate } label: {
-            Label("Bot に依頼", systemImage: "arrow.turn.up.right").fixedSize()
-          }.buttonStyle(.manta(.secondary)).controlSize(.small)
-        }
-      }
       ChatAttachments()
       if !matches.isEmpty {
         SkillSuggestions(options: matches, index: skillIndex, select: complete)
         Hairline()
       }
       HStack(alignment: .bottom, spacing: 12) {
-        AttachImageButton()
+        ComposerAddButton(botID: bot.id)
+          .id(bot.id)
         ConversationInput(
           text: Binding(
             get: { store.draft },
@@ -133,11 +117,6 @@ struct ConversationComposer: View {
             Label("応答を中断", systemImage: "stop.fill")
           }
           .buttonStyle(.borderless).foregroundStyle(Color.mantaWarning).frame(height: 36)
-        }
-        if layout.columnWidth >= 490 && (!compact || empty) {
-          Text(store.busy ? "↵ 送信待ち · ⌘↵ 中断して送信" : "↵ 送信 · ⇧↵ 改行")
-            .font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
-            .lineLimit(1).frame(height: 36).accessibilityHidden(true)
         }
         Button { send(false) } label: {
           Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))

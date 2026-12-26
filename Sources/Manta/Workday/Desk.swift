@@ -17,10 +17,11 @@ struct DeskHeader: View {
           .buttonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
       }
       if !store.backStack.isEmpty { DeskBackButton() }
-      Text(store.page.title).font(display.ui(18, .bold)).lineLimit(1).fixedSize()
-        .accessibilityAddTraits(.isHeader)
       if store.page == .chat, let bot = store.mainBot {
-        ChatBotIdentity(bot: bot)
+        ChatBotIdentity(bot: bot).id(bot.id).accessibilityAddTraits(.isHeader)
+      } else {
+        Text(store.page.title).font(display.ui(18, .bold)).lineLimit(1).fixedSize()
+          .accessibilityAddTraits(.isHeader)
       }
       if store.page == .dashboard {
         TimelineView(.everyMinute) { clock in
@@ -87,21 +88,6 @@ struct DeskHeader: View {
     Button { store.navigate(page) } label: {
       Label(page.title, systemImage: page.symbol)
     }.buttonStyle(.manta(.link)).fixedSize().help(page.title)
-  }
-}
-
-struct ChatBotIdentity: View {
-  @Environment(\.display) private var display
-  @EnvironmentObject private var store: Store
-  let bot: Bot
-
-  var body: some View {
-    Button { store.navigate(.profile, botID: bot.id) } label: {
-      HStack(spacing: 8) {
-        BotAvatar(size: 28, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
-        Text(bot.name).font(display.ui(15, .bold)).lineLimit(1).truncationMode(.middle)
-      }
-    }.buttonStyle(.plain).help("\(bot.name) の概要を開く")
   }
 }
 
