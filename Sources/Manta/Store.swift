@@ -153,6 +153,12 @@ final class Store: ObservableObject {
     }
   }
 
+  func retireProfile() {
+    readable = false
+    histories.removeAll()
+    historyIndex = nil
+  }
+
   func save() { attempt { try library.save(home) } }
 
   func setAppearance(_ value: DisplayPreferences) {

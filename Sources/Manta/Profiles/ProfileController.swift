@@ -78,6 +78,31 @@ final class ProfileController: ObservableObject {
     catalog = updated
   }
 
+  var replacement: ProfileRecord? {
+    profiles.first { $0.id != catalog?.activeID && stores[$0.id] != nil }
+  }
+
+  func deleteCurrent(id: String, switchingTo next: String?,
+                     trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws {
+    guard var updated = catalog, updated.activeID == id, let store = active,
+          next == replacement?.id else {
+      throw MantaError("切り替え先のプロフィールを確認してください。")
+    }
+    guard store.turns.isEmpty, store.pending.isEmpty, store.outbox.values.allSatisfy({ $0.isEmpty }),
+          store.worktreeCleanupActivity == nil else {
+      throw MantaError("実行中の仕事や承認待ち、作業ツリーの整理が終わってから削除してください。")
+    }
+    let warning = try updated.deleteActive(id: id, switchingTo: next, trash: trash)
+    store.retireProfile()
+    let cleared = store.services.retireProfile()
+    stores[id] = nil
+    catalog = updated
+    if next == nil { load() }
+    active?.navigate(.chat, push: false)
+    let warnings = [warning, cleared ? nil : "キーチェーンに連携先の認証情報が残っている可能性があります。"].compactMap { $0 }
+    if !warnings.isEmpty { active?.error = warnings.joined(separator: "\n") }
+  }
+
   func tick(refreshServices: Bool) {
     for store in stores.values {
       store.tick()

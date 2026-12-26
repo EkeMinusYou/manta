@@ -76,6 +76,13 @@ struct ProfileCredentialsTests {
     #expect(restoredFirst.snapshots[connection.id]?.warning == "fixture credential missing")
     #expect(restoredLegacy.snapshots[connection.id]?.account == "legacy-fixture")
     #expect(restoredSecond.snapshots[connection.id]?.account == "second-fixture")
+
+    #expect(restoredSecond.retireProfile())
+    #expect(restoredSecond.connections.isEmpty)
+    #expect(throws: ServiceFailure.self) {
+      try keychain.store(for: ServiceLogin(profile: second)).read(connection)
+    }
+    #expect(try keychain.store(for: ServiceLogin(profile: legacy)).read(connection) == "legacy-fixture")
   }
 }
 

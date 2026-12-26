@@ -212,6 +212,8 @@ struct ProfileSettingsPane: View {
   let profileID: String
   @State private var knowledge: ProfileKnowledge?
   @State private var issue: String?
+  @State private var deleting = false
+  @State private var deletionError: String?
   @State private var editingProfile = false
   @State private var editingNote: EditingNote?
 
@@ -266,6 +268,35 @@ struct ProfileSettingsPane: View {
             Spacer(minLength: 8)
             Button("再読み込み", action: loadKnowledge).buttonStyle(.manta(.link)).fixedSize()
           }.padding(.top, 12)
+        }
+        Hairline().padding(.vertical, 23)
+        HStack(spacing: 14) {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("プロフィールの削除").font(display.ui(17, .bold))
+            caption(controller.replacement == nil && controller.profiles.count > 1
+              ? "削除するには、切り替え先のプロフィールが必要です。"
+              : "プロジェクトと作業ツリーは元の場所に残ります。")
+          }
+          Spacer(minLength: 0)
+          Button("削除…", role: .destructive) { deleting = true }
+            .buttonStyle(.plain).font(display.ui(14, .semibold)).foregroundStyle(.red)
+            .fixedSize().disabled(controller.replacement == nil && controller.profiles.count > 1)
+            .accessibilityLabel("プロフィールを削除")
+        }
+        .alert("「\(profile.name)」を削除しますか？", isPresented: $deleting) {
+          Button("キャンセル", role: .cancel) {}
+          Button("削除", role: .destructive) {
+            do { try controller.deleteCurrent(id: profile.id, switchingTo: controller.replacement?.id) }
+            catch { deletionError = error.localizedDescription }
+          }
+        } message: {
+          let after = controller.replacement.map { "「\($0.name)」に切り替わります。" }
+            ?? "最後のプロフィールなので、空の「プライベート」を作成します。"
+          Text("Bot、会話、記憶、予約、専用アカウント設定をゴミ箱に移し、サービス連携を解除します。Mac の元の CLI ログインは残ります。" + after)
+        }
+        if let deletionError {
+          Text(deletionError).font(display.ui(13)).foregroundStyle(Color.mantaWarning)
+            .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
         }
       }
       .onAppear(perform: loadKnowledge)

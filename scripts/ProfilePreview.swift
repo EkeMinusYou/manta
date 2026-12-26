@@ -47,7 +47,7 @@ extension Preview {
         .padding(.horizontal, 22).padding(.top, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.mantaSurface),
-      work, "profile-settings", 624, 474)
+      work, "profile-settings", 624, 590)
     try render(DeskSidebar(hub: work.services, height: 820, hide: {}),
                work, "profile-sidebar-wide", 260, 820)
     try render(DeskSidebar(hub: work.services, height: 600, hide: {}),

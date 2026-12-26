@@ -208,6 +208,20 @@ final class ServiceHub: ObservableObject {
     error = nil
   }
 
+  func retireProfile() -> Bool {
+    var cleared = readable
+    readable = false
+    for connection in connections {
+      reset(connection.id)
+      if connection.keepLogin {
+        do { try credentials.remove(connection) }
+        catch { cleared = false }
+      }
+    }
+    preferences = ServicePreferences()
+    return cleared
+  }
+
   private func reset(_ id: UUID) {
     tasks[id]?.cancel()
     tasks[id] = nil

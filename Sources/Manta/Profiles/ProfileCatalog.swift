@@ -93,6 +93,63 @@ struct ProfileCatalog {
     profiles = updated.profiles
   }
 
+  // Commit the index first. A crash must never leave a registered, half-empty home.
+  mutating func deleteActive(id: String, switchingTo next: String?,
+                             trash: (URL) throws -> Void) throws -> String? {
+    guard id == activeID, let target = profiles.first(where: { $0.id == id }) else {
+      throw MantaError("削除対象のプロフィールが変更されています。")
+    }
+    var remaining = profiles.filter { $0.id != id }
+    let replacement: ProfileRecord
+    if let next, let existing = remaining.first(where: { $0.id == next }) {
+      replacement = existing
+    } else if remaining.isEmpty && next == nil {
+      replacement = try Self.makeProfile(name: "プライベート", symbol: "person.crop.circle", legacy: false)
+      remaining.append(replacement)
+    } else {
+      throw MantaError("切り替え先のプロフィールを確認してください。")
+    }
+    let updated = Snapshot(profiles: remaining, activeID: replacement.id)
+    return try Self.lock.withLock {
+      try requireCurrentSnapshot()
+      let source = try home(for: target)
+      let worktrees = source.appendingPathComponent("worktrees")
+      let separate = try target.legacy || Self.fileType(at: worktrees) != nil
+      let folder = separate ? root.appendingPathComponent("Manta-" + id, isDirectory: true) : source
+      if next == nil {
+        let fresh = Self.profileDirectory(at: root).appendingPathComponent(replacement.id, isDirectory: true)
+        try Self.makeDirectory(at: fresh)
+        do { try Self.save(updated, at: root) }
+        catch {
+          Self.removeEmptyDirectory(at: fresh)
+          throw error
+        }
+      } else {
+        _ = try home(for: replacement)
+        try Self.save(updated, at: root)
+      }
+      profiles = updated.profiles
+      activeID = updated.activeID
+      do {
+        if separate {
+          // Keep Git checkout paths stable and never move the shared legacy root.
+          try Self.makeDirectory(at: folder)
+          for name in Self.dataFiles + Self.dataDirectories where name != "worktrees" {
+            let item = source.appendingPathComponent(name)
+            if try Self.fileType(at: item) != nil {
+              try FileManager.default.moveItem(at: item, to: folder.appendingPathComponent(name))
+            }
+          }
+        }
+        try trash(folder)
+        return nil
+      } catch {
+        return "プロフィールを削除しましたが、ゴミ箱に移せなかったデータがあります。\n"
+          + Set([source.path, folder.path]).sorted().joined(separator: "\n") + "\n" + error.localizedDescription
+      }
+    }
+  }
+
   private func requireUniqueName(_ name: String, excluding id: String? = nil) throws {
     guard !profiles.contains(where: {
       $0.id != id && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
