@@ -47,7 +47,7 @@ struct MessageImageTests {
     let reference = try #require(MessageImageReference(line: "![Sample](attachments/a.png)"))
     let directory = MessageImageDirectory(profile: root, bot: chat)
     let file = allowed.appendingPathComponent(reference.filename)
-    try makePNG(at: file)
+    try Self.makePNG(at: file)
 
     let thumbnail = try #require(directory.thumbnail(reference, maxPixelSize: 32))
     #expect(thumbnail.width == 32)
@@ -77,7 +77,7 @@ struct MessageImageTests {
     let reference = try #require(MessageImageReference(line: "![Sample](attachments/a.png)"))
     let directory = MessageImageDirectory(profile: root, bot: bot)
     let file = allowed.appendingPathComponent(reference.filename)
-    try makePNG(at: file)
+    try Self.makePNG(at: file)
 
     for entry in [file, allowed, bot, bots] {
       let moved = root.appendingPathComponent("elsewhere")
@@ -102,7 +102,7 @@ struct MessageImageTests {
     let reference = try #require(MessageImageReference(line: "![Sample](attachments/a.png)"))
     let directory = MessageImageDirectory(profile: root, bot: chat)
     let file = folder.appendingPathComponent(reference.filename)
-    try makePNG(at: file)
+    try Self.makePNG(at: file)
     let decoder = MessageImageDecoder()
     let first = await decoder.load(reference, from: directory, maxPixels: 640)
     let cached = await decoder.load(reference, from: directory, maxPixels: 640)
@@ -115,7 +115,7 @@ struct MessageImageTests {
     #expect(missing == nil)
   }
 
-  private func makePNG(at file: URL) throws {
+  static func makePNG(at file: URL) throws {
     let context = try #require(CGContext(
       data: nil, width: 128, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
