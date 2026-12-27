@@ -151,7 +151,7 @@ struct ConversationTests {
     #expect(store.settingsPage == .bot && store.settingsBotTab == .basics)
   }
 
-  @Test func historyNavigationRestoresMessagesPostedWhileReadingASource() throws {
+  @Test func historyNavigationRestoresMessagesPostedWhileReadingASource() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let store = Store(home: root)
@@ -162,7 +162,7 @@ struct ConversationTests {
     for i in 1...80 { try store.record(store.selected, "assistant", "発言 \(i)") }
     store.restoreRecent()
     #expect(store.hasEarlier)
-    store.loadMore()
+    await store.loadMore()
     #expect(!store.hasEarlier)
     #expect(store.messages.first?.id == source)
     store.reveal(source)
@@ -170,7 +170,7 @@ struct ConversationTests {
     #expect(store.messages.count == 25)
     #expect(store.sourceMessageID == source)
     #expect(!store.hasEarlier && store.hasLater)
-    store.loadLater()
+    await store.loadLater()
     #expect(store.messages.count == 82)
     #expect(store.messages.last?.text == "Web の検証が完了")
     #expect(store.sourceMessageID == source)
@@ -180,7 +180,7 @@ struct ConversationTests {
     #expect(store.sourceMessageID == nil)
   }
 
-  @Test func pagingFromAnOldResultDoesNotDropOrDuplicateMessages() throws {
+  @Test func pagingFromAnOldResultDoesNotDropOrDuplicateMessages() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let store = Store(home: root, executable: { _ in nil })
@@ -192,7 +192,7 @@ struct ConversationTests {
       for entry in entries { try history.append(entry) }
     }
     store.restoreRecent()
-    for _ in 0..<6 { store.loadMore() }
+    for _ in 0..<6 { await store.loadMore() }
     #expect(store.messages == entries)
     #expect(!store.hasEarlier && !store.hasLater)
     var listing = try TimelineIndex(scope: .requests(date), history: history)
@@ -205,15 +205,15 @@ struct ConversationTests {
     #expect(store.messages == Array(entries[191...239]))
     #expect(store.hasEarlier && store.hasLater)
     for _ in 0..<3 {
-      store.loadMore()
-      store.loadLater()
+      await store.loadMore()
+      await store.loadLater()
     }
     #expect(!store.hasEarlier && !store.hasLater)
     #expect(store.messages == entries)
     #expect(store.sourceMessageID == entries[215].id)
     try store.record(store.selected, "assistant", "最後の発言")
     #expect(store.hasLater)
-    store.loadLater()
+    await store.loadLater()
     #expect(store.messages.count == 408)
     #expect(!store.hasLater)
     let search = try TimelineIndex(scope: .search("発言"), history: history)

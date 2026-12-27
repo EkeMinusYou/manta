@@ -186,19 +186,78 @@ struct WorkItem: Identifiable {
   }
 }
 
-extension Store {
-  var executionItems: [WorkItem] {
-    WorkItem.collect(jobs: library.jobs, runs: scheduler.runs,
-                     receipts: library.receipts ?? [], approvals: pending)
+// A profile owns one projection. Streaming text changes do not change task membership.
+@MainActor
+final class WorkIndex {
+  let scheduleRevision: UInt64
+  let turnKeys: Set<String>
+  let executions: [WorkItem]
+  lazy var tasks = grouped()
+  lazy var visible = tasks.filter { item in
+    item.goal != nil || item.run != nil || !item.jobs.isEmpty || item.approvals.isEmpty ||
+      item.approvals.contains { $0.turnKey != nil } ||
+      item.delegations.contains { $0.state != .proposed }
+  }
+  lazy var active = visible.filter(\.active)
+  lazy var recent = Array(visible.lazy.filter { !$0.active }.prefix(5))
+  lazy var sidebarCount = visible.count { $0.active || $0.goal?.state == .paused }
+  private let goals: [String: BotGoal]
+  private var saved = [ScheduleSource: String]()
+  let scheduled: Set<ScheduleSource>
+  private var timeline: (bot: String, revision: UInt64, links: [String?: [WorkItem]])?
+
+  init(_ store: Store) {
+    scheduleRevision = store.scheduler.revision
+    turnKeys = Set(store.turns.keys)
+    goals = store.library.goals ?? [:]
+    scheduled = Set(store.scheduler.automations.compactMap(\.source))
+    for receipt in store.library.receipts ?? []
+    where receipt.id == WorkItem.key(receipt.botID, receipt.origin) {
+      saved[ScheduleSource(conversation: receipt.botID, message: receipt.origin)] = receipt.id
+    }
+    for run in store.scheduler.runs {
+      if let message = run.originMessageID {
+        saved[ScheduleSource(conversation: run.botID, message: message)] = run.workID
+      }
+    }
+    for (key, goal) in goals {
+      if let message = goal.origin {
+        saved[ScheduleSource(conversation: goal.owner ?? key, message: message)] = key
+      }
+    }
+    executions = WorkItem.collect(jobs: store.library.jobs, runs: store.scheduler.runs,
+                                  receipts: store.library.receipts ?? [], approvals: store.pending)
   }
 
-  func executionItem(_ key: String) -> WorkItem? { executionItems.first { $0.id == key } }
+  func savedTask(bot: String, request: String) -> String? {
+    saved[ScheduleSource(conversation: bot, message: request)]
+  }
 
-  var workItems: [WorkItem] {
-    let raw = executionItems
+  func links(for bot: String, messages: [Message], revision: UInt64) -> [String?: [WorkItem]] {
+    if let timeline, timeline.bot == bot, timeline.revision == revision { return timeline.links }
+    let ids = Set(messages.map(\.id))
+    var grouped = [String?: [WorkItem]]()
+    for task in tasks {
+      let origin: String?
+      if let source = task.source, source.conversation == bot {
+        origin = source.message
+      } else if let goal = task.goal, goal.owner == bot {
+        origin = goal.origin
+      } else if let job = task.jobs.first(where: { $0.botID == bot }) {
+        origin = job.originMessageID
+      } else { continue }
+      if let origin, ids.contains(origin) { grouped[origin, default: []].append(task) }
+      else if task.active { grouped[nil, default: []].append(task) }
+    }
+    timeline = (bot, revision, grouped)
+    return grouped
+  }
+
+  private func grouped() -> [WorkItem] {
+    let raw = executions
     var index = Dictionary(uniqueKeysWithValues: raw.map { ($0.id, $0) })
     var tasks = [WorkItem]()
-    for (key, var goal) in library.goals ?? [:] {
+    for (key, var goal) in goals {
       let owner = goal.owner ?? key
       goal.owner = owner
       let parts = goal.results.compactMap { id -> WorkItem? in
@@ -209,7 +268,7 @@ extension Store {
       if goal.created == nil { goal.created = parts.first?.startedAt }
       var task = WorkItem(id: key, receipt: parts.first?.receipt, jobs: parts.flatMap(\.jobs),
                           approvals: parts.flatMap(\.approvals), goal: goal, executions: parts)
-      task.stopping = goal.state == .cancelled && (turns[goal.executionKey(key)] != nil || parts.contains(where: \.active))
+      task.stopping = goal.state == .cancelled && (turnKeys.contains(goal.executionKey(key)) || parts.contains(where: \.active))
       tasks.append(task)
     }
     let visible = raw.filter { index[$0.id] != nil }
@@ -218,13 +277,23 @@ extension Store {
     }
   }
 
-  var visibleTasks: [WorkItem] {
-    workItems.filter { item in
-      item.goal != nil || item.run != nil || !item.jobs.isEmpty || item.approvals.isEmpty ||
-        item.approvals.contains { $0.turnKey != nil } ||
-        item.delegations.contains { $0.state != .proposed }
+}
+
+extension Store {
+  var work: WorkIndex {
+    if let workIndex, workIndex.scheduleRevision == scheduler.revision,
+       workIndex.turnKeys.count == turns.count, turns.keys.allSatisfy(workIndex.turnKeys.contains) {
+      return workIndex
     }
+    let index = WorkIndex(self)
+    workIndex = index
+    return index
   }
+
+  var executionItems: [WorkItem] { work.executions }
+  func executionItem(_ key: String) -> WorkItem? { executionItems.first { $0.id == key } }
+  var workItems: [WorkItem] { work.tasks }
+  var visibleTasks: [WorkItem] { work.visible }
 
   func workItem(_ key: String) -> WorkItem? {
     workItems.first { $0.id == key || $0.goal?.results.contains(key) == true } ?? executionItem(key)

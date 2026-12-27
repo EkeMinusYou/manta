@@ -148,6 +148,7 @@ struct ContentView: View {
         }
       }
     }
+    .environment(\.messageRenderCache, store.renderCache)
     .environmentObject(store.scheduler)
     .environmentObject(store.services)
     .onChange(of: sidebarVisible) {

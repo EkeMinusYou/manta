@@ -1,5 +1,14 @@
 import SwiftUI
 
+// Preserve stable message IDs without copying every row on a scroll position change.
+struct IndexedRows<Row>: RandomAccessCollection {
+  private let rows: [Row]
+  init(_ rows: [Row]) { self.rows = rows }
+  var startIndex: Int { rows.startIndex }
+  var endIndex: Int { rows.endIndex }
+  subscript(index: Int) -> (offset: Int, element: Row) { (index, rows[index]) }
+}
+
 @MainActor
 struct ConversationTimeline: View {
   @Environment(\.display) private var display
@@ -22,8 +31,7 @@ struct ConversationTimeline: View {
 
   var body: some View {
     let messages = store.messages
-    let messageIDs = Set(messages.map(\.id))
-    let jobs = workByMessage(messageIDs)
+    let jobs = store.work.links(for: bot.id, messages: messages, revision: store.messageRevision)
     if store.sourceMessageID != nil {
       HStack(spacing: 14) {
         Label("過去の会話", systemImage: "clock.arrow.circlepath")
@@ -45,7 +53,7 @@ struct ConversationTimeline: View {
             Text("\(bot.name)との会話").font(.title2.bold())
           }.padding(.vertical, 36)
         }
-        ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+        ForEach(IndexedRows(messages), id: \.element.id) { index, message in
           let previous = index > 0 ? messages[index - 1].date : nil
           let newDay =
             previous.map { !Calendar.current.isDate($0, inSameDayAs: message.date) } ?? true
@@ -115,15 +123,15 @@ struct ConversationTimeline: View {
     }
     .onScrollGeometryChange(for: Edges.self) { geometry in
       Edges(
-        above: geometry.visibleRect.height > 0 && geometry.visibleRect.minY < 240,
+        above: geometry.visibleRect.height > 0 && geometry.visibleRect.minY < 480,
         below: geometry.visibleRect.maxY + 120 >= geometry.contentSize.height)
     } action: { _, edges in
       pinnedToBottom = edges.below
-      if edges.above { store.loadMore() }
-      if edges.below { store.loadLater() }
+      if edges.above { Task { await store.loadMore() } }
+      if edges.below { Task { await store.loadLater() } }
     }
     .onChange(of: store.latest[bot.id]) {
-      if pinnedToBottom { store.loadLater() }
+      if pinnedToBottom { Task { await store.loadLater() } }
     }
     .onChange(of: bot.id) {
       pinnedToBottom = true
@@ -156,24 +164,6 @@ struct ConversationTimeline: View {
         }.mantaButtonStyle(.manta(.secondary)).padding(.bottom, 12)
       }
     }
-  }
-
-  private func workByMessage(_ messageIDs: Set<String>) -> [String?: [WorkItem]] {
-    var grouped = [String?: [WorkItem]]()
-    for task in store.workItems {
-      let origin: String?
-      if let source = task.source, source.conversation == bot.id {
-        origin = source.message
-      } else if let goal = task.goal, goal.owner == bot.id {
-        origin = goal.origin
-      } else if let job = task.jobs.first(where: { $0.botID == bot.id }) {
-        origin = job.originMessageID
-      } else { continue }
-      if let origin, messageIDs.contains(origin) {
-        grouped[origin, default: []].append(task)
-      } else if task.active { grouped[nil, default: []].append(task) }
-    }
-    return grouped
   }
 
   private func workLinks(_ tasks: [WorkItem]) -> some View {
@@ -292,12 +282,10 @@ struct ConversationTimeline: View {
     .help("この発言に返信").accessibilityLabel("この発言に返信")
     CopyButton(value: message.text)
     if message.role == "assistant", message.suggestion == nil, let request = message.requestID {
-      let run = scheduler.runs.last { $0.botID == bot.id && $0.originMessageID == request }
-      let key = run?.workID ?? WorkItem.key(bot.id, request)
-      let task = store.library.goals?.first { ($0.value.owner ?? $0.key) == bot.id && $0.value.origin == request }
-      let saved = task != nil || run != nil || store.library.receipts?.contains { $0.id == key } == true
+      let destination = store.work.savedTask(bot: bot.id, request: request)
+      let saved = destination != nil
       Button {
-        if saved { store.navigate(.request(task?.key ?? key)) }
+        if let destination { store.navigate(.request(destination)) }
         else { store.attempt { _ = try store.keepResult(message, in: bot.id) } }
       } label: {
         Image(systemName: saved ? "bookmark.fill" : "bookmark")
@@ -308,7 +296,7 @@ struct ConversationTimeline: View {
     }
     if message.role == "user" {
       let source = ScheduleSource(conversation: bot.id, message: message.id)
-      let saved = scheduler.automations.contains { $0.source == source }
+      let saved = store.work.scheduled.contains(source)
       let label = saved ? "この発言から作った予約を見る" : "この内容で予約を作成"
       Button { store.openSchedule(from: message, in: bot.id) } label: {
         Image(systemName: saved ? "calendar.badge.checkmark" : "calendar.badge.plus")

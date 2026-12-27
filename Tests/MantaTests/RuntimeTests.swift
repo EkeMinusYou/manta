@@ -42,7 +42,7 @@ struct RuntimeTests {
     #expect(host.handle(answer).problem == nil)
     #expect(host.handle(answer).problem != nil)
     #expect(replies == [0])
-    #expect(host.handle(poll).states[profile.id]?.pending.isEmpty == true)
+    #expect(host.handle(poll).states[profile.id]?.pending?.isEmpty == true)
     #expect(!host.canUpdate)
     owner.turns.removeAll()
     #expect(host.canUpdate)

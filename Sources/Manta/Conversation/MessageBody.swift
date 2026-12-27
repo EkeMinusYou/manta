@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MessageBody: View {
   @Environment(\.display) private var display
+  @Environment(\.messageRenderCache) private var cache
   let text: String
   var chat = false
   var sent = false
@@ -99,7 +100,9 @@ struct MessageBody: View {
   }
 
   var body: some View {
-    let parsed = Self.blocks(text, preserveProse: sent, showsImages: attachmentDirectory != nil)
+    let images = attachmentDirectory != nil
+    let parsed = cache?.blocks(text, preserveProse: sent, showsImages: images)
+      ?? Self.blocks(text, preserveProse: sent, showsImages: images)
     let blocks = Self.blocksForDisplay(parsed, lineLimit: lineLimit)
     VStack(alignment: .leading, spacing: 11) {
       ForEach(Array(blocks.enumerated()), id: \.offset) { index, part in

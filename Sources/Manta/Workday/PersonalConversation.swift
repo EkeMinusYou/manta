@@ -80,9 +80,8 @@ struct Dashboard: View {
   let hasInspector: Bool
 
   var body: some View {
-    let items = store.visibleTasks
-    let active = items.filter(\.active)
-    let recent = items.filter { !$0.active }
+    let active = store.work.active
+    let recent = store.work.recent
     DeskScroll {
       if !hasInspector {
         compactAgenda

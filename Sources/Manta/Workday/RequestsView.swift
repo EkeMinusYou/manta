@@ -67,7 +67,7 @@ struct RequestsView: View {
             if searching {
               ProgressView("結果の本文を検索中…").controlSize(.small).padding(.vertical, 12)
             } else if items.isEmpty { empty }
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+            ForEach(IndexedRows(items), id: \.element.id) { index, item in
               VStack(alignment: .leading, spacing: 0) {
                 if index == 0 || !sameDay(items[index - 1], item) {
                   Group {

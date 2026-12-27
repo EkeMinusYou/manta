@@ -72,7 +72,7 @@ struct ScheduleSuggestion: Codable, Hashable {
   }
 }
 
-struct ScheduleSource: Codable, Equatable {
+struct ScheduleSource: Codable, Hashable {
   let conversation: String
   let message: String
 }

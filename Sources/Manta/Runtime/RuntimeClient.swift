@@ -15,9 +15,11 @@ extension Store {
 extension ProfileController {
   var revisions: [String: UUID] { stores.mapValues(\.runtimeRevision) }
 
+  private var known: [String: RuntimeVersions] { stores.compactMapValues(\.receivedVersions) }
+
   func remote(_ operation: RuntimeRequest.Operation) throws {
     guard let runtime else { throw RuntimeSocket.unavailable }
-    let reply = try runtime.exchange(RuntimeRequest(operation: operation, revisions: revisions))
+    let reply = try runtime.exchange(RuntimeRequest(operation: operation, revisions: revisions, known: known))
     switch operation {
     case .perform, .poll: break
     default: try reloadMirrors(reply)
@@ -35,9 +37,10 @@ extension ProfileController {
     polling = true
     defer { polling = false }
     let before = revisions
+    let request = RuntimeRequest(operation: .poll, revisions: before, known: known)
     do {
       let reply = try await Task.detached {
-        try runtime.exchange(RuntimeRequest(operation: .poll, revisions: before))
+        try runtime.exchange(request)
       }.value
       // A command may have committed while the poll was in flight.
       for (id, state) in reply.states where stores[id]?.runtimeRevision == before[id] {

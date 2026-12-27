@@ -113,7 +113,10 @@ struct ScheduleState: Codable {
 
 @MainActor
 final class Scheduler: ObservableObject {
-    @Published private(set) var state: ScheduleState
+    private(set) var revision: UInt64 = 0
+    @Published private(set) var state: ScheduleState {
+        didSet { revision &+= 1 }
+    }
     @Published private(set) var error: String?
     private let directory: URL
     private let file: URL
@@ -124,9 +127,9 @@ final class Scheduler: ObservableObject {
 
     weak var mirror: Store?
 
-    func reflect(_ value: ScheduleState, problem: String?) {
-        state = value
-        error = problem
+    func reflect(_ value: ScheduleState?, problem: String?) {
+        if let value { state = value }
+        if error != problem { error = problem }
     }
 
     init(home: URL, mirrorOnly: Bool = false) {

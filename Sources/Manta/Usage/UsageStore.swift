@@ -34,7 +34,7 @@ struct AccountUsage: Codable {
   }
 }
 
-struct TurnUsage: Codable {
+struct TurnUsage: Codable, Equatable {
   let jobID: String?
   let tokens: UsageTokens
   let date: Date
@@ -46,7 +46,7 @@ final class UsageStore: ObservableObject {
   @Published private(set) var turns: [String: [String: TurnUsage]] = [:]
 
   func reflect(_ values: [String: AccountUsage], turns: [String: [String: TurnUsage]]) {
-    self.turns = turns
+    if self.turns != turns { self.turns = turns }
     for (id, value) in values where accounts[id]?.loading != true &&
       (accounts[id]?.updatedAt ?? .distantPast) < (value.updatedAt ?? .distantPast) {
       accounts[id] = value

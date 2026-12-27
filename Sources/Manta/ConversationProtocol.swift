@@ -16,6 +16,11 @@ struct Turn {
       appendOutput(newValue)
     }
   }
+  // UI snapshots already contain only the public response. Do not parse it a second time.
+  mutating func displaySnapshot(_ text: String) {
+    rawOutput = text
+    response = nil
+  }
   var visibleOutput: String { response?.text ?? rawOutput }
   var activity = "接続中…"
   var children = [NativeChild]()

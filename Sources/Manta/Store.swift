@@ -9,6 +9,7 @@ enum AppSheet: Identifiable {
 final class Store: ObservableObject {
   let runtime: RuntimeSocket?
   var runtimeRevision = UUID()
+  var receivedVersions: RuntimeVersions?
   var runtimeGeneration = UUID()
   var messageIDs = [String: String]()
   var lastRuntimeError: String?
@@ -20,7 +21,18 @@ final class Store: ObservableObject {
   let usage = UsageStore()
   let readUsage: UsageReader?
   let executable: (Provider) -> URL?
-  @Published var library = Library()
+  let renderCache = MessageRenderCache()
+  var workIndex: WorkIndex?
+  var workRevision: UInt64 = 0
+  var messageRevision: UInt64 = 0
+  @Published var library = Library() {
+    didSet { invalidateWork() }
+  }
+
+  private func invalidateWork() {
+    workRevision &+= 1
+    workIndex = nil
+  }
   @Published private(set) var appearance = DisplayPreferences()
   let viewport = ConversationViewport()
   @Published private var previewWidth: DisplayPreferences.Width?
@@ -50,8 +62,12 @@ final class Store: ObservableObject {
       refreshNotes()
     }
   }
-  @Published var messages = [Message]()
-  @Published var pending = [Approval]()
+  @Published var messages = [Message]() {
+    didSet { messageRevision &+= 1 }
+  }
+  @Published var pending = [Approval]() {
+    didSet { invalidateWork() }
+  }
   @Published var composerFocusRequest = 0
   @Published var draft = ""
   @Published var chatMetrics: [String: UsageTokens] = [:]
@@ -476,24 +492,49 @@ final class Store: ObservableObject {
     }
   }
 
-  func loadMore() {
-    guard hasEarlier, let first = messages.first?.id else { return }
-    attempt {
-      let limit = Self.historyPageSize
-      let page = try history(selected).messages(before: first, limit: limit + 1)
-      hasEarlier = page.count > limit
-      messages.insert(contentsOf: page.suffix(limit), at: 0)
+  private struct PageRequest: Hashable {
+    let bot: String
+    let jump: UUID?
+    let anchor: String
+    let earlier: Bool
+  }
+  private var reads = Set<PageRequest>()
+
+  func loadMore() async { await loadPage(earlier: true) }
+  func loadLater() async { await loadPage(earlier: false) }
+
+  private func loadPage(earlier: Bool) async {
+    guard readable, earlier ? hasEarlier : hasLater,
+      let anchor = earlier ? messages.first?.id : messages.last?.id else { return }
+    let request = PageRequest(bot: selected, jump: historyJump?.requestID, anchor: anchor, earlier: earlier)
+    guard reads.insert(request).inserted else { return }
+    defer { reads.remove(request) }
+
+    let limit = Self.historyPageSize
+    let latestID = messageIDs[selected]
+    do {
+      let history = try history(selected)
+      let page = try await Task.detached(priority: .userInitiated) {
+        try earlier ? history.messages(before: anchor, limit: limit + 1)
+                    : history.messages(after: anchor, limit: limit + 1)
+      }.value
+      // A jump or bot switch can replace the window while SQLite is reading.
+      guard readable, selected == request.bot, historyJump?.requestID == request.jump,
+        !Task.isCancelled else { return }
+      if earlier, hasEarlier, messages.first?.id == anchor {
+        hasEarlier = page.count > limit
+        messages.insert(contentsOf: page.suffix(limit), at: 0)
+      } else if !earlier, hasLater, messages.last?.id == anchor {
+        hasLater = page.count > limit || (latestID != messageIDs[selected] && page.last?.id != messageIDs[selected])
+        messages.append(contentsOf: page.prefix(limit))
+      }
+    } catch {
+      if readable, selected == request.bot, historyJump?.requestID == request.jump {
+        self.error = error.localizedDescription
+      }
     }
   }
-  func loadLater() {
-    guard hasLater, let last = messages.last?.id else { return }
-    attempt {
-      let limit = Self.historyPageSize
-      let page = try history(selected).messages(after: last, limit: limit + 1)
-      hasLater = page.count > limit
-      messages.append(contentsOf: page.prefix(limit))
-    }
-  }
+
   func restoreRecent() {
     sourceMessageID = nil
     historyIndex = nil

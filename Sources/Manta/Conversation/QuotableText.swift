@@ -6,6 +6,7 @@ struct QuotableText: NSViewRepresentable {
     case body, heading, code, sent, title
   }
 
+  @Environment(\.messageRenderCache) private var cache
   @Environment(\.display) private var display
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -25,7 +26,7 @@ struct QuotableText: NSViewRepresentable {
     let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
     if view.appearance?.name != appearance { view.appearance = NSAppearance(named: appearance) }
     view.update(
-      text: text, style: style, display: display, lineLimit: lineLimit, language: language)
+      text: text, style: style, display: display, lineLimit: lineLimit, language: language, cache: cache)
   }
 
   static func dismantleNSView(_ view: QuoteTextView, coordinator: ()) {
@@ -228,6 +229,7 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
   private static let quoteTitle = "選択範囲を引用"
   private static let unconstrained: CGFloat = 1_000_000
   private let storage = NSTextStorage()
+  private var measured = [CGFloat: CGSize]()
   private var source: String?
   private var style: QuotableText.Style?
   private var language = ""
@@ -274,10 +276,11 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
 
   func update(
     text: String, style: QuotableText.Style, display: DisplayPreferences, lineLimit: Int?,
-    language: String = ""
+    language: String = "", cache: MessageRenderCache? = nil
   ) {
     let maximumLines = lineLimit ?? 0
     if let container = textContainer, container.maximumNumberOfLines != maximumLines {
+      measured.removeAll(keepingCapacity: true)
       container.maximumNumberOfLines = maximumLines
       container.lineBreakMode = lineLimit == nil ? .byWordWrapping : .byTruncatingTail
       invalidateIntrinsicContentSize()
@@ -285,6 +288,7 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
     let sameText = self.style == style && source?.utf8.elementsEqual(text.utf8) == true
     let changed = !sameText || self.language != language
     guard changed || self.display != display else { return }
+    measured.removeAll(keepingCapacity: true)
     let ranges = selectedRanges
     if changed {
       highlighting?.cancel()
@@ -299,7 +303,9 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
       let reusable = changed ? [] : spans
       spans = []
       textContainer?.lineFragmentPadding = style != .code && text.contains("`") ? 2 : 0
-      storage.setAttributedString(QuotableText.attributedText(text, style: style, display: display))
+      let rendered = cache?.attributedText(text, style: style, display: display)
+        ?? QuotableText.attributedText(text, style: style, display: display)
+      storage.setAttributedString(rendered)
       applyColors(reusable)
     }
     source = text
@@ -360,13 +366,17 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
     guard let manager = layoutManager, let container = textContainer else { return .zero }
     let available = width.flatMap { $0.isFinite ? max(1, $0) : nil } ?? Self.unconstrained
     constrain(to: available)
+    if let size = measured[available] { return size }
     manager.ensureLayout(for: container)
     let rect = manager.usedRect(for: container)
     let trailingLine =
       manager.extraLineFragmentTextContainer === container
       ? manager.extraLineFragmentUsedRect.maxY : 0
-    return CGSize(
+    let size = CGSize(
       width: min(available, ceil(rect.maxX)), height: ceil(max(rect.maxY, trailingLine)))
+    if measured.count >= 4 { measured.removeAll(keepingCapacity: true) }
+    measured[available] = size
+    return size
   }
 
   override func layout() {

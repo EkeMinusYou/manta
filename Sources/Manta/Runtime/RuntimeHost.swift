@@ -14,6 +14,8 @@ struct RuntimeRequest: Codable {
   var version: Int = 1
   var operation: Operation
   var revisions: [String: UUID] = [:]
+  // Older clients omit this field and always receive complete snapshots.
+  var known: [String: RuntimeVersions]?
 }
 
 struct RuntimeReply: Codable {
@@ -140,7 +142,7 @@ final class RuntimeHost {
     } catch { reply.problem = error.localizedDescription }
     observe()
     for (id, store) in profiles.stores where request.revisions[id] != store.runtimeRevision {
-      reply.states[id] = RuntimeState(store)
+      reply.states[id] = RuntimeState(store, known: request.known?[id])
     }
     return reply
   }

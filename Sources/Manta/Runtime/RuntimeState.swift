@@ -36,7 +36,7 @@ struct LiveTurn: Codable {
     value.roundID = round
     value.requestID = requestID
     value.assignment = assignment
-    value.output = text
+    value.displaySnapshot(text)
     value.activity = activity
     value.request = request
     value.children = children
@@ -87,13 +87,25 @@ struct LiveApproval: Codable {
   }
 }
 
+struct RuntimeVersions: Codable {
+  let generation: UUID
+  let work, schedule: UInt64
+
+  @MainActor init(_ store: Store) {
+    generation = store.runtimeGeneration
+    work = store.workRevision
+    schedule = store.scheduler.revision
+  }
+}
+
 struct RuntimeState: Codable {
+  let versions: RuntimeVersions?
   let revision, generation: UUID
-  let library: Library
+  let library: Library?
   let turns: [String: LiveTurn]
-  let pending: [LiveApproval]
+  let pending: [LiveApproval]?
   let queue: [String: [OutgoingChat]]
-  let schedule: ScheduleState
+  let schedule: ScheduleState?
   let scheduleError: String?
   let latest, messageIDs: [String: String]
   let metrics: [String: UsageTokens]
@@ -103,12 +115,16 @@ struct RuntimeState: Codable {
   let rows: [WorktreeCleanupRow]
   let problem: String?
 
-  @MainActor init(_ store: Store) {
+  @MainActor init(_ store: Store, known: RuntimeVersions? = nil) {
+    let version = RuntimeVersions(store)
+    versions = version
+    let sameHost = known?.generation == version.generation
+    let sameWork = sameHost && known?.work == version.work
     revision = store.runtimeRevision
     generation = store.runtimeGeneration
-    library = store.library
+    library = sameWork ? nil : store.library
     turns = store.turns.mapValues(LiveTurn.init)
-    pending = store.pending.map(LiveApproval.init)
+    pending = sameWork ? nil : store.pending.map(LiveApproval.init)
     queue = store.outbox.mapValues { messages in
       messages.map {
         OutgoingChat(
@@ -116,7 +132,7 @@ struct RuntimeState: Codable {
           images: [], reply: $0.reply, choice: $0.choice)
       }
     }
-    schedule = store.scheduler.state
+    schedule = sameHost && known?.schedule == version.schedule ? nil : store.scheduler.state
     scheduleError = store.scheduler.error
     latest = store.latest
     messageIDs = store.messageIDs
@@ -137,20 +153,21 @@ extension Store {
     let changed = state.messageIDs.keys.filter { messageIDs[$0] != state.messageIDs[$0] }
     runtimeRevision = state.revision
     messageIDs = state.messageIDs
-    library = state.library
-    turns = state.turns.mapValues(\.turn)
-    pending = state.pending.map(\.item)
-    outbox = state.queue
+    receivedVersions = state.versions
+    if let library = state.library { self.library = library }
+    if !turns.isEmpty || !state.turns.isEmpty { turns = state.turns.mapValues(\.turn) }
+    if let pending = state.pending { self.pending = pending.map(\.item) }
+    if !outbox.isEmpty || !state.queue.isEmpty { outbox = state.queue }
     scheduler.reflect(state.schedule, problem: state.scheduleError)
-    latest.merge(state.latest) { _, new in new }
-    chatMetrics = state.metrics
+    if !changed.isEmpty || initial || restarted { latest.merge(state.latest) { _, new in new } }
+    if chatMetrics != state.metrics { chatMetrics = state.metrics }
     usage.reflect(state.accounts, turns: state.usage)
-    worktreeCleanupActivity = state.cleanup
-    worktreeCleanupRows = state.rows
+    if worktreeCleanupActivity != state.cleanup { worktreeCleanupActivity = state.cleanup }
+    if !worktreeCleanupRows.isEmpty || !state.rows.isEmpty { worktreeCleanupRows = state.rows }
     if let problem = state.problem, problem != lastRuntimeError { error = problem }
     lastRuntimeError = state.problem
     if initial { navigate(.chat, push: false) }
-    unread.formUnion(changed)
+    if !changed.isEmpty { unread.formUnion(changed) }
     if changed.contains(selected) || restarted {
       if sourceMessageID != nil {
         hasLater = true
@@ -162,6 +179,6 @@ extension Store {
       }
       markConversationRead()
     }
-    if changed.contains(selected) || restarted || state.turns.isEmpty { refreshNotes() }
+    if changed.contains(selected) || restarted || (!initial && state.library != nil && state.turns.isEmpty) { refreshNotes() }
   }
 }
