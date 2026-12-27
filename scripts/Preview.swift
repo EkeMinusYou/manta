@@ -725,6 +725,14 @@ enum Preview {
     ]
     try render(ContentView(), store, "reading-wide", 1280, 890)
     try render(ContentView(), store, "reading-compact", 860, 890, dark: true)
+    store.messages = (1...240).map { index in
+      Message(role: index.isMultiple(of: 2) ? "assistant" : "user",
+        text: "記録 \(index)\n" + (index.isMultiple(of: 6) ? sample : "対象の範囲を確認しました。"))
+    }
+    try render(ContentView(), store, "transcript-bottom", 1280, 820)
+    store.sourceMessageID = store.messages[109].id
+    try render(ContentView(), store, "transcript-source", 860, 600, dark: true)
+    store.sourceMessageID = nil
     store.messages = [request, response]
     try render(ContentView(), store, "code-conversation", 1280, 820)
     try render(ContentView(), store, "code-compact", 860, 600, dark: true)

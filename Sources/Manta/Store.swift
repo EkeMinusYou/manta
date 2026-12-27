@@ -79,7 +79,10 @@ final class Store: ObservableObject {
   var delegationDrafts: [String: String] = [:]
   @Published var soul = ""
   @Published var memory = ""
-  @Published var memorySections = [MemorySection]()
+  private(set) var memoryRevision: UInt64 = 0
+  @Published var memorySections = [MemorySection]() {
+    didSet { memoryRevision &+= 1 }
+  }
   @Published var error: String?
   @Published var sheet: AppSheet?
   @Published var showsSettings = false
@@ -510,7 +513,7 @@ final class Store: ObservableObject {
     guard reads.insert(request).inserted else { return }
     defer { reads.remove(request) }
 
-    let limit = Self.historyPageSize
+    let limit = runtime == nil ? Self.historyPageSize : 20
     let latestID = messageIDs[selected]
     do {
       let history = try history(selected)

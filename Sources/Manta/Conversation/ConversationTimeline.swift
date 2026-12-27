@@ -13,6 +13,8 @@ struct ConversationFollow {
   private(set) var pinned = true
   private(set) var moving = false
 
+  init(pinned: Bool = true) { self.pinned = pinned }
+
   mutating func transition(to phase: ScrollPhase, distance: CGFloat) {
     if phase == .idle {
       if moving { pinned = distance <= 3 }
@@ -31,18 +33,15 @@ struct ConversationTimeline: View {
   @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
   @EnvironmentObject private var scheduler: Scheduler
-  @State private var position = ScrollPosition(idType: String.self)
-  @State private var follow = ConversationFollow()
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.locale) private var locale
+  @State private var position = TranscriptPosition()
+  @State private var pinned = true
   let bot: Bot
   let showWork: (String) -> Void
 
   private var attachmentDirectory: MessageImageDirectory {
     MessageImageDirectory(profile: store.home, bot: store.folder(bot.id))
-  }
-
-  private struct Edges: Equatable {
-    let above: Bool
-    let below: Bool
   }
 
   var body: some View {
@@ -61,43 +60,82 @@ struct ConversationTimeline: View {
       }.font(display.ui(14, .medium)).lineLimit(1).padding(.horizontal, 20)
         .padding(.vertical, 5).background(display.accent.tint)
     }
-    ScrollView {
-      LazyVStack(spacing: display.messageSpacing) {
+    let status = messages.isEmpty || (store.sourceMessageID == nil && (
+      !store.streaming.isEmpty || jobs[nil]?.contains(where: \.active) == true ||
+      store.turns[bot.id]?.children.isEmpty == false || (store.busy && !store.activity.isEmpty)))
+    TranscriptScroll(
+      style: TranscriptStyle(display: display, scheme: scheme, locale: locale,
+        work: ObjectIdentifier(store.work), notes: store.memoryRevision,
+        bubbleWidth: layout.bubbleWidth, compact: layout.compactHeight),
+      messages: messages, revision: store.messageRevision, status: status,
+      column: layout.columnWidth, spacing: display.messageSpacing,
+      position: position, jump: store.historyJump, earlier: store.hasEarlier, later: store.hasLater
+    ) { atBottom, above, below in
+      guard store.selected == bot.id else { return }
+      if pinned != atBottom { pinned = atBottom }
+      if above { Task { await store.loadMore() } }
+      if below { Task { await store.loadLater() } }
+    } row: { index in
+      AnyView(
+        content(index, messages: messages, jobs: jobs)
+          .environmentObject(store).environmentObject(scheduler)
+          .environment(\.messageRenderCache, store.renderCache)
+          .environment(\.conversationLayout, layout)
+          .mantaStyle(display)
+          .environment(\.locale, locale)
+          .environment(\.colorScheme, scheme))
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .onAppear { store.markConversationRead() }
+    .overlay(alignment: .bottom) {
+      if !pinned && store.sourceMessageID == nil {
+        Button {
+          position.scrollTo()
+        } label: {
+          Label("最新へ", systemImage: "arrow.down")
+        }.mantaButtonStyle(.manta(.secondary)).padding(.bottom, 12)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func content(_ index: Int?, messages: [Message], jobs: [String?: [WorkItem]]) -> some View {
+    if let index {
+      let message = messages[index]
+      let previous = index > 0 ? messages[index - 1].date : nil
+      let newDay =
+        previous.map { !Calendar.current.isDate($0, inSameDayAs: message.date) } ?? true
+      let pause = previous.map { message.date.timeIntervalSince($0) >= 300 } ?? false
+      VStack(spacing: min(18, display.messageSpacing)) {
+        if newDay || pause {
+          HStack(spacing: 6) {
+            if Calendar.current.isDateInToday(message.date) {
+              if newDay { Text("今日") }
+            } else if newDay {
+              Text(message.date, format: .dateTime.year().month().day().weekday())
+            }
+            timestamp(message.date)
+          }
+          .font(display.ui(12))
+          .foregroundStyle(Color.mantaMuted)
+          .accessibilityAddTraits(.isHeader)
+        }
+        let continued = index > 0 && !newDay && !pause && store.sourceMessageID != message.id
+          && jobs[messages[index - 1].id] == nil && message.continuesAnswer(after: messages[index - 1])
+        row(message, showsTime: !newDay && !pause, continued: continued)
+        if let rows = message.children { ChildProgress(rows: rows).padding(.leading, 44) }
+        if let suggestion = message.suggestion, let request = message.requestID {
+          ScheduleSuggestionLink(conversation: bot.id, messageID: request, suggestion: suggestion)
+        }
+        if let linked = jobs[message.id] { workLinks(linked) }
+      }
+    } else {
+      VStack(spacing: display.messageSpacing) {
         if store.messages.isEmpty && store.streaming.isEmpty {
           VStack(spacing: 15) {
             BotAvatar(size: 58, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
             Text("\(bot.name)との会話").font(.title2.bold())
           }.padding(.vertical, 36)
-        }
-        ForEach(IndexedRows(messages), id: \.element.id) { index, message in
-          let previous = index > 0 ? messages[index - 1].date : nil
-          let newDay =
-            previous.map { !Calendar.current.isDate($0, inSameDayAs: message.date) } ?? true
-          let pause = previous.map { message.date.timeIntervalSince($0) >= 300 } ?? false
-          VStack(spacing: min(18, display.messageSpacing)) {
-            if newDay || pause {
-              HStack(spacing: 6) {
-                if Calendar.current.isDateInToday(message.date) {
-                  if newDay { Text("今日") }
-                } else if newDay {
-                  Text(message.date, format: .dateTime.year().month().day().weekday())
-                }
-                timestamp(message.date)
-              }
-              .font(display.ui(12))
-              .foregroundStyle(Color.mantaMuted)
-              .accessibilityAddTraits(.isHeader)
-            }
-            let continued = index > 0 && !newDay && !pause && store.sourceMessageID != message.id
-              && jobs[messages[index - 1].id] == nil && message.continuesAnswer(after: messages[index - 1])
-            row(message, showsTime: !newDay && !pause, continued: continued)
-            if let rows = message.children { ChildProgress(rows: rows).padding(.leading, 44) }
-            if let suggestion = message.suggestion, let request = message.requestID {
-              ScheduleSuggestionLink(conversation: bot.id, messageID: request, suggestion: suggestion)
-            }
-            if let linked = jobs[message.id] { workLinks(linked) }
-          }
-          .id(message.id)
         }
         if store.sourceMessageID == nil && !store.streaming.isEmpty {
           assistantRow(store.streaming, time: nil)
@@ -120,49 +158,6 @@ struct ConversationTimeline: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.leading, 44)
         }
-      }
-      .scrollTargetLayout()
-      .padding(.horizontal, 31)
-      .padding(.vertical, 24)
-      .frame(maxWidth: layout.columnWidth)
-      .frame(maxWidth: .infinity)
-    }
-    .scrollPosition($position, anchor: .top)
-    .defaultScrollAnchor(store.sourceMessageID == nil ? .bottom : .top, for: .initialOffset)
-    .defaultScrollAnchor(
-      follow.followsChanges && store.sourceMessageID == nil ? .bottom : nil, for: .sizeChanges)
-    .onAppear { store.markConversationRead() }
-    .onScrollPhaseChange { _, phase, context in
-      let geometry = context.geometry
-      follow.transition(to: phase, distance: geometry.contentSize.height - geometry.visibleRect.maxY)
-    }
-    .onScrollGeometryChange(for: Edges.self) { geometry in
-      Edges(
-        above: geometry.visibleRect.height > 0 && geometry.visibleRect.minY < 480,
-        below: geometry.visibleRect.maxY + 120 >= geometry.contentSize.height)
-    } action: { _, edges in
-      if edges.above && store.hasEarlier { Task { await store.loadMore() } }
-      if edges.below && store.hasLater { Task { await store.loadLater() } }
-    }
-    .onChange(of: store.latest[bot.id]) {
-      if follow.followsChanges && store.hasLater { Task { await store.loadLater() } }
-    }
-    .onChange(of: store.historyJump, initial: true) { previous, jump in
-      if let jump {
-        position.scrollTo(id: jump.messageID, anchor: .center)
-      } else if previous != nil {
-        follow = ConversationFollow()
-        position.scrollTo(edge: .bottom)
-      }
-    }
-    .overlay(alignment: .bottom) {
-      if !follow.pinned && store.sourceMessageID == nil {
-        Button {
-          follow = ConversationFollow()
-          position.scrollTo(edge: .bottom)
-        } label: {
-          Label("最新へ", systemImage: "arrow.down")
-        }.mantaButtonStyle(.manta(.secondary)).padding(.bottom, 12)
       }
     }
   }
@@ -216,7 +211,7 @@ struct ConversationTimeline: View {
             attachmentDirectory: attachmentDirectory,
             onQuote: { store.replyTo(message, selection: $0) }
           ) {
-            position.scrollTo(id: message.id, anchor: .top)
+            position.scrollTo(id: message.id)
           }
           .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
           HStack(spacing: 3) {
@@ -265,7 +260,7 @@ struct ConversationTimeline: View {
 
   private func open(_ id: String) {
     if store.sourceMessageID == id {
-      position.scrollTo(id: id, anchor: .center)
+      position.scrollTo(id: id, centered: true)
     } else {
       store.reveal(id)
     }

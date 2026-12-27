@@ -42,27 +42,38 @@ struct MessageImageDirectory: Hashable {
   let bot: URL
 
   func thumbnail(_ reference: MessageImageReference, maxPixelSize: Int) -> CGImage? {
-    guard let data = attachment(reference),
-      let source = CGImageSourceCreateWithData(
-        data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-      let type = CGImageSourceGetType(source), type as String == reference.type.identifier,
-      let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-      let width = properties[kCGImagePropertyPixelWidth] as? Int,
-      let height = properties[kCGImagePropertyPixelHeight] as? Int,
-      (1...16_384).contains(width), (1...16_384).contains(height), width * height <= 100_000_000
-    else { return nil }
-
-    return CGImageSourceCreateThumbnailAtIndex(
-      source, 0,
-      [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceShouldCacheImmediately: true,
-        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-      ] as CFDictionary)
+    guard let file = attachment(reference) else { return nil }
+    return file.thumbnail(reference, maxPixelSize: maxPixelSize)
   }
 
-  private func attachment(_ reference: MessageImageReference) -> Data? {
+  struct Attachment {
+    let handle: FileHandle
+    let info: stat
+    static let maxBytes = 20 * 1_024 * 1_024
+
+    func thumbnail(_ reference: MessageImageReference, maxPixelSize: Int) -> CGImage? {
+      guard let data = try? handle.read(upToCount: Self.maxBytes + 1), data.count == info.st_size,
+        let source = CGImageSourceCreateWithData(
+          data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+        let type = CGImageSourceGetType(source), type as String == reference.type.identifier,
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        let width = properties[kCGImagePropertyPixelWidth] as? Int,
+        let height = properties[kCGImagePropertyPixelHeight] as? Int,
+        (1...16_384).contains(width), (1...16_384).contains(height), width * height <= 100_000_000
+      else { return nil }
+
+      return CGImageSourceCreateThumbnailAtIndex(
+        source, 0,
+        [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceShouldCacheImmediately: true,
+          kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ] as CFDictionary)
+    }
+  }
+
+  func attachment(_ reference: MessageImageReference) -> Attachment? {
     let root = profile.standardizedFileURL
     let parts = bot.standardizedFileURL.pathComponents
     guard root.isFileURL, bot.isFileURL, parts.starts(with: root.pathComponents) else { return nil }
@@ -85,24 +96,39 @@ struct MessageImageDirectory: Hashable {
     let file = openat(directory, reference.filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard file >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
-    let maxBytes = 20 * 1_024 * 1_024
     var info = stat()
     guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-      info.st_size > 0, info.st_size <= maxBytes,
-      let data = try? handle.read(upToCount: maxBytes + 1), data.count == info.st_size
+      info.st_size > 0, info.st_size <= Attachment.maxBytes
     else { return nil }
-    return data
+    return Attachment(handle: handle, info: info)
   }
 }
 
-private actor MessageImageDecoder {
+actor MessageImageDecoder {
+  private let cache: NSCache<NSString, CGImage> = {
+    let cache = NSCache<NSString, CGImage>()
+    cache.countLimit = 32
+    cache.totalCostLimit = 24 * 1024 * 1024
+    return cache
+  }()
   static let shared = MessageImageDecoder()
 
   func load(
     _ reference: MessageImageReference, from directory: MessageImageDirectory, maxPixels: Int
   ) -> CGImage? {
-    guard !Task.isCancelled else { return nil }
-    return directory.thumbnail(reference, maxPixelSize: maxPixels)
+    // Validate the path and opened file even on cache hits. Never reuse a replaced attachment.
+    guard !Task.isCancelled, let file = directory.attachment(reference) else { return nil }
+    let info = file.info
+    let key = [directory.profile.path, directory.bot.path, reference.filename, String(maxPixels),
+               String(info.st_dev), String(info.st_ino), String(info.st_size),
+               String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
+      .joined(separator: "\0") as NSString
+    if let image = cache.object(forKey: key) { return image }
+    guard let image = file.thumbnail(reference, maxPixelSize: maxPixels) else { return nil }
+    if maxPixels <= 640 {
+      cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+    }
+    return image
   }
 }
 
@@ -151,6 +177,9 @@ struct MessageImageView: View {
         .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 8))
       }
     }
+    // Reserve the same bounds before and after decoding, including inside a user bubble.
+    .frame(maxWidth: 320, alignment: .leading)
+    .frame(height: 220, alignment: .center)
     .task {
       let image = await MessageImageDecoder.shared.load(reference, from: directory, maxPixels: 640)
       guard !Task.isCancelled else { return }

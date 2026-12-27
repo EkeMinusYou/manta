@@ -5,6 +5,22 @@ import Testing
 
 @MainActor
 struct ConversationPerformanceTests {
+  @Test func anchorPreservesPixelsAcrossPrependAndMeasurement() {
+    let a = TranscriptGeometry.Key.message("a")
+    let b = TranscriptGeometry.Key.message("b")
+    let c = TranscriptGeometry.Key.message("c")
+    let old = TranscriptGeometry(keys: [b, c], heights: [b: 110, c: 900], spacing: 12)
+    let top = old.origins[1] + 279
+    let added = TranscriptGeometry(keys: [a, b, c], heights: [b: 110, c: 900], spacing: 12)
+    let moved = added.anchoredOffset(from: old, top: top)
+    #expect(moved == added.origins[2] + 279)
+    let measured = TranscriptGeometry(keys: [a, b, c], heights: [a: 850, b: 80, c: 900], spacing: 12)
+    #expect(measured.anchoredOffset(from: added, top: moved) == measured.origins[2] + 279)
+    #expect(measured.index(at: measured.origins[1]) == 1)
+    #expect(measured.index(at: -10) == 0)
+    #expect(measured.index(at: measured.height) == 2)
+  }
+
   @Test func followWaitsForMomentumToEndAtTheBottom() {
     var follow = ConversationFollow()
     #expect(follow.followsChanges)
@@ -48,8 +64,11 @@ struct ConversationPerformanceTests {
     mirror.openBotChat(other.id)
     #expect(mirror.messages.count == 16)
     #expect(mirror.hasEarlier)
+    let visible = mirror.messages
     await mirror.loadMore()
-    await mirror.loadMore()
+    #expect(mirror.messages.count == 36)
+    #expect(Array(mirror.messages.suffix(visible.count)) == visible)
+    for _ in 0..<4 { await mirror.loadMore() }
     #expect(!mirror.hasEarlier)
     #expect(mirror.messages.map(\.text) == (0..<100).map(String.init))
     for _ in 0..<100 where mirror.soul.isEmpty { try await Task.sleep(for: .milliseconds(10)) }

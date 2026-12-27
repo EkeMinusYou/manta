@@ -92,6 +92,29 @@ struct MessageImageTests {
     #expect(directory.thumbnail(reference, maxPixelSize: 32) == nil)
   }
 
+  @Test func cachedImagesStillRequireAValidFile() async throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: root) }
+    let chat = root.appendingPathComponent("chat")
+    let folder = chat.appendingPathComponent("attachments")
+    try files.createDirectory(at: folder, withIntermediateDirectories: true)
+    let reference = try #require(MessageImageReference(line: "![Sample](attachments/a.png)"))
+    let directory = MessageImageDirectory(profile: root, bot: chat)
+    let file = folder.appendingPathComponent(reference.filename)
+    try makePNG(at: file)
+    let decoder = MessageImageDecoder()
+    let first = await decoder.load(reference, from: directory, maxPixels: 640)
+    let cached = await decoder.load(reference, from: directory, maxPixels: 640)
+    #expect(first != nil && first === cached)
+    try Data("invalid".utf8).write(to: file, options: .atomic)
+    let replaced = await decoder.load(reference, from: directory, maxPixels: 640)
+    #expect(replaced == nil)
+    try files.removeItem(at: file)
+    let missing = await decoder.load(reference, from: directory, maxPixels: 640)
+    #expect(missing == nil)
+  }
+
   private func makePNG(at file: URL) throws {
     let context = try #require(CGContext(
       data: nil, width: 128, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
