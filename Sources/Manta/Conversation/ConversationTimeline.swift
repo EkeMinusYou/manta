@@ -9,6 +9,22 @@ struct IndexedRows<Row>: RandomAccessCollection {
   subscript(index: Int) -> (offset: Int, element: Row) { (index, rows[index]) }
 }
 
+struct ConversationFollow {
+  private(set) var pinned = true
+  private(set) var moving = false
+
+  mutating func transition(to phase: ScrollPhase, distance: CGFloat) {
+    if phase == .idle {
+      if moving { pinned = distance <= 3 }
+      moving = false
+    } else if phase != .animating {
+      moving = true
+    }
+  }
+
+  var followsChanges: Bool { pinned && !moving }
+}
+
 @MainActor
 struct ConversationTimeline: View {
   @Environment(\.display) private var display
@@ -16,7 +32,7 @@ struct ConversationTimeline: View {
   @EnvironmentObject private var store: Store
   @EnvironmentObject private var scheduler: Scheduler
   @State private var position = ScrollPosition(idType: String.self)
-  @State private var pinnedToBottom = true
+  @State private var follow = ConversationFollow()
   let bot: Bot
   let showWork: (String) -> Void
 
@@ -114,50 +130,35 @@ struct ConversationTimeline: View {
     .scrollPosition($position, anchor: .top)
     .defaultScrollAnchor(store.sourceMessageID == nil ? .bottom : .top, for: .initialOffset)
     .defaultScrollAnchor(
-      pinnedToBottom && store.sourceMessageID == nil ? .bottom : nil, for: .sizeChanges)
-    .onAppear {
-      if store.sourceMessageID == nil {
-        store.markConversationRead()
-        position.scrollTo(edge: .bottom)
-      }
+      follow.followsChanges && store.sourceMessageID == nil ? .bottom : nil, for: .sizeChanges)
+    .onAppear { store.markConversationRead() }
+    .onScrollPhaseChange { _, phase, context in
+      let geometry = context.geometry
+      follow.transition(to: phase, distance: geometry.contentSize.height - geometry.visibleRect.maxY)
     }
     .onScrollGeometryChange(for: Edges.self) { geometry in
       Edges(
         above: geometry.visibleRect.height > 0 && geometry.visibleRect.minY < 480,
         below: geometry.visibleRect.maxY + 120 >= geometry.contentSize.height)
     } action: { _, edges in
-      pinnedToBottom = edges.below
-      if edges.above { Task { await store.loadMore() } }
-      if edges.below { Task { await store.loadLater() } }
+      if edges.above && store.hasEarlier { Task { await store.loadMore() } }
+      if edges.below && store.hasLater { Task { await store.loadLater() } }
     }
     .onChange(of: store.latest[bot.id]) {
-      if pinnedToBottom { Task { await store.loadLater() } }
-    }
-    .onChange(of: bot.id) {
-      pinnedToBottom = true
-      position.scrollTo(edge: .bottom)
-    }
-    .onChange(of: store.messages.last?.id) {
-      if pinnedToBottom && store.sourceMessageID == nil {
-        position.scrollTo(edge: .bottom)
-      }
+      if follow.followsChanges && store.hasLater { Task { await store.loadLater() } }
     }
     .onChange(of: store.historyJump, initial: true) { previous, jump in
       if let jump {
         position.scrollTo(id: jump.messageID, anchor: .center)
       } else if previous != nil {
-        pinnedToBottom = true
-        position.scrollTo(edge: .bottom)
-      }
-    }
-    .onChange(of: store.streaming) {
-      if pinnedToBottom && store.sourceMessageID == nil {
+        follow = ConversationFollow()
         position.scrollTo(edge: .bottom)
       }
     }
     .overlay(alignment: .bottom) {
-      if !pinnedToBottom && store.sourceMessageID == nil {
+      if !follow.pinned && store.sourceMessageID == nil {
         Button {
+          follow = ConversationFollow()
           position.scrollTo(edge: .bottom)
         } label: {
           Label("最新へ", systemImage: "arrow.down")

@@ -179,6 +179,6 @@ extension Store {
       }
       markConversationRead()
     }
-    if changed.contains(selected) || restarted || (!initial && state.library != nil && state.turns.isEmpty) { refreshNotes() }
+    if changed.contains(selected) || restarted || (!initial && state.library != nil && state.turns.isEmpty) { refreshVisibleNotes() }
   }
 }

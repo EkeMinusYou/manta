@@ -59,7 +59,7 @@ final class Store: ObservableObject {
       memory = ""
       memorySections = []
       restoreRecent()
-      refreshNotes()
+      refreshVisibleNotes()
     }
   }
   @Published var messages = [Message]() {
@@ -542,7 +542,7 @@ final class Store: ObservableObject {
     hasLater = false
     guard bot != nil else { return }
     attempt {
-      let limit = Self.historyPageSize
+      let limit = runtime == nil ? Self.historyPageSize : 16
       let entries = try history(selected).recent(limit: limit + 1)
       hasEarlier = entries.count > limit
       messages = Array(entries.suffix(limit))
@@ -611,7 +611,35 @@ final class Store: ObservableObject {
     }
     return message.id
   }
+  private var noteRead: Task<Void, Never>?
+
+  func refreshVisibleNotes() {
+    guard runtime != nil, page.hasTimeline else { refreshNotes(); return }
+    noteRead?.cancel()
+    guard bot != nil else { return }
+    attempt {
+      let h = try history(selected)
+      let id = selected
+      noteRead = Task { [weak self] in
+        guard !Task.isCancelled else { return }
+        do {
+          let notes = try await Task.detached(priority: .utility) {
+            let soul = try h.soul()
+            let memory = try h.memory()
+            return (soul, memory, try h.memorySections(memory))
+          }.value
+          guard !Task.isCancelled, let self, self.readable, self.selected == id else { return }
+          (self.soul, self.memory, self.memorySections) = notes
+        } catch {
+          guard !Task.isCancelled, let self, self.readable, self.selected == id else { return }
+          self.error = error.localizedDescription
+        }
+      }
+    }
+  }
+
   func refreshNotes() {
+    noteRead?.cancel()
     guard bot != nil else { return }
     attempt {
       let h = try history(selected)

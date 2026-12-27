@@ -3,7 +3,7 @@ import SwiftUI
 
 struct QuotableText: NSViewRepresentable {
   enum Style: Equatable {
-    case body, heading, code, sent, title
+    case body, prose, heading, code, sent, title
   }
 
   @Environment(\.messageRenderCache) private var cache
@@ -43,6 +43,27 @@ struct QuotableText: NSViewRepresentable {
   static func attributedText(_ text: String, style: Style, display: DisplayPreferences)
     -> NSAttributedString
   {
+    if style == .prose {
+      let result = NSMutableAttributedString()
+      for part in text.components(separatedBy: "\n\n") {
+        let paragraph = attributedText(part, style: .body, display: display)
+        guard paragraph.length > 0 else { continue }
+        if result.length > 0 {
+          result.append(NSAttributedString(string: "\n"))
+          let start = result.length
+          result.append(paragraph)
+          let first = (paragraph.string as NSString).paragraphRange(for: NSRange(location: 0, length: 0))
+          let range = NSRange(location: start, length: first.length)
+          let original = paragraph.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+          let style = original?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+          style.paragraphSpacingBefore = 11
+          result.addAttribute(.paragraphStyle, value: style, range: range)
+        } else {
+          result.append(paragraph)
+        }
+      }
+      return result
+    }
     let family = display.font.isEmpty ? display.appFont : display.font
     let size = CGFloat(
       style == .title ? 14 * Double(display.uiScale) / 100 : Double(display.fontSize))

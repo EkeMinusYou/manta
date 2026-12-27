@@ -42,14 +42,14 @@ final class MessageRenderCache {
   func attributedText(_ text: String, style: QuotableText.Style, display: DisplayPreferences)
     -> NSAttributedString
   {
-    guard style == .body || style == .heading else {
+    guard style == .body || style == .prose || style == .heading else {
       return QuotableText.attributedText(text, style: style, display: display)
     }
     if preferences != display {
       formatted.removeAllObjects()
       preferences = display
     }
-    let id = key(text, mode: style == .heading ? 1 : 0)
+    let id = key(text, mode: style == .heading ? 1 : (style == .prose ? 2 : 0))
     if let value = formatted.object(forKey: id) { return value }
     let value = NSAttributedString(attributedString: QuotableText.attributedText(text, style: style, display: display))
     formatted.setObject(value, forKey: id, cost: id.length + 8 * value.length + 512)

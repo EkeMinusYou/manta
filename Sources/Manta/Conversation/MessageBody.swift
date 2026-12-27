@@ -75,6 +75,28 @@ struct MessageBody: View {
     return result
   }
 
+  // Each prose run needs only one selectable NSTextView. Keep code, images and headings separate.
+  static func groupedProse(_ blocks: [Block]) -> [Block] {
+    var result = [Block]()
+    var paragraphs = [String]()
+    func flush() {
+      if !paragraphs.isEmpty {
+        result.append(.text(paragraphs.joined(separator: "\n\n")))
+        paragraphs.removeAll(keepingCapacity: true)
+      }
+    }
+    for block in blocks {
+      if case .text(let text) = block {
+        paragraphs.append(text)
+      } else {
+        flush()
+        result.append(block)
+      }
+    }
+    flush()
+    return result
+  }
+
   static func blocksForDisplay(_ blocks: [Block], lineLimit: Int?) -> [(
     block: Block, lineLimit: Int?
   )] {
@@ -103,7 +125,8 @@ struct MessageBody: View {
     let images = attachmentDirectory != nil
     let parsed = cache?.blocks(text, preserveProse: sent, showsImages: images)
       ?? Self.blocks(text, preserveProse: sent, showsImages: images)
-    let blocks = Self.blocksForDisplay(parsed, lineLimit: lineLimit)
+    let group = chat && !sent && lineLimit == nil && onQuote != nil && parsed.count > 1
+    let blocks = Self.blocksForDisplay(group ? Self.groupedProse(parsed) : parsed, lineLimit: lineLimit)
     VStack(alignment: .leading, spacing: 11) {
       ForEach(Array(blocks.enumerated()), id: \.offset) { index, part in
         let (block, limit) = part
@@ -124,7 +147,8 @@ struct MessageBody: View {
         case .text(let value):
           if chat {
             QuotableText(
-              text: value, style: sent ? .sent : .body, lineLimit: limit, onQuote: onQuote)
+              text: value, style: sent ? .sent : (group && value.contains("\n\n") ? .prose : .body),
+              lineLimit: limit, onQuote: onQuote)
           } else {
             inline(value).fixedSize(horizontal: false, vertical: true)
           }
