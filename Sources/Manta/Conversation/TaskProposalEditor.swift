@@ -57,6 +57,7 @@ struct TaskProposalEditor: View {
 
 extension Store {
   func confirmProposals(_ rows: [Approval], edits: [UUID: String], continuous: Bool) throws {
+    if runtime != nil { try invoke(.confirmProposals(rows.map(\.id), edits, continuous)); return }
     guard let first = rows.first, let bot = library.conversation(first.botID) else {
       throw MantaError("担当を確認してください。")
     }

@@ -44,7 +44,7 @@ struct Delegation: Identifiable, Codable, Equatable {
   }
 }
 
-struct SpecialistRun {
+struct SpecialistRun: Codable {
   let workID: String
   let delegationID: String
   var key: String { "delegation/" + delegationID }

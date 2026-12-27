@@ -18,6 +18,12 @@ extension Store {
 
   @discardableResult
   func requestDelegation(to targets: [Bot], task: String) -> Bool {
+    if runtime != nil {
+      guard forward(.requestDelegation(targets, task)) else { return false }
+      if selected == mainBotID && sourceMessageID != nil { restoreRecent() }
+      if page == .dashboard { navigate(.chat) }
+      return true
+    }
     let task = task.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !targets.isEmpty, Set(targets.map(\.id)).count == targets.count else { return false }
     return attempt {
@@ -50,6 +56,7 @@ extension Store {
 
   @discardableResult
   func confirmDelegation(_ id: UUID, task: String) -> Bool {
+    if runtime != nil { return forward(.confirmDelegation(id, task)) }
     let task = task.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !task.isEmpty, let index = pending.firstIndex(where: { $0.id == id }),
       var proposal = pending[index].delegation, let key = pending[index].workID,
@@ -161,6 +168,7 @@ extension Store {
   }
 
   func stopDelegation(_ delegation: Delegation, in key: String) {
+    if runtime != nil { forward(.stopDelegation(delegation, key)); return }
     guard let receipt = library.receipts?.first(where: { $0.id == key }),
       receipt.delegations?.contains(delegation) == true, delegation.outcome == nil
     else { return }

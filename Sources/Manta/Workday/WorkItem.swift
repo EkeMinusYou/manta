@@ -235,6 +235,10 @@ extension Store {
     _ message: Message, in id: String, title: String? = nil,
     keyOverride: String? = nil, outcome: WorkOutcome? = .completed, unstartedCount: Int = 0, delegations: [Delegation] = []
   ) throws -> String {
+    if runtime != nil {
+      try invoke(.keepResult(message, id))
+      return WorkItem.key(id, message.requestID ?? "")
+    }
     guard let bot = library.conversation(id), message.role == "assistant",
           let original = message.requestID,
           let prompt = try history(id).message(original),
@@ -294,6 +298,7 @@ extension Store {
 
   @discardableResult
   func saveSchedule(_ entry: Automation) -> Bool {
+    if runtime != nil { return forward(.saveSchedule(entry)) }
     var value = entry
     if let bot = bots.first(where: { $0.id == entry.botID }) {
       if let problem = scheduleProblem(entry) { error = problem; return false }
@@ -308,6 +313,7 @@ extension Store {
   }
 
   func toggleSchedule(_ entry: Automation) {
+    if runtime != nil { forward(.toggleSchedule(entry)); return }
     guard let current = scheduler.automations.first(where: { $0.id == entry.id }) else { return }
     if !current.enabled, let problem = scheduleProblem(current) {
       error = problem

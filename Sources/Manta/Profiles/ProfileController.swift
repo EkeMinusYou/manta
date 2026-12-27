@@ -6,13 +6,17 @@ final class ProfileController: ObservableObject {
   @Published var error: String?
   private(set) var stores: [String: Store] = [:]
   let skillDirectory: URL?
-  private let root: URL
+  let root: URL
+  let runtime: RuntimeSocket?
+  var polling = false
+  var failedPolls = 0
   private let managedPath: String
   private let readUsage: UsageReader?
   private let executable: (Provider) -> URL?
 
-  init(root: URL, skillDirectory: URL? = nil, readUsage: UsageReader? = nil, executable: @escaping (Provider) -> URL? = Workspace.executable) {
+  init(root: URL, runtime: RuntimeSocket? = nil, skillDirectory: URL? = nil, readUsage: UsageReader? = nil, executable: @escaping (Provider) -> URL? = Workspace.executable) {
     self.root = root
+    self.runtime = runtime
     self.skillDirectory = skillDirectory
     managedPath = root.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
     self.readUsage = readUsage
@@ -29,8 +33,30 @@ final class ProfileController: ObservableObject {
     return path == managedPath || path.hasPrefix(managedPath + "/")
   }
 
+  func reloadMirrors(_ reply: RuntimeReply) throws {
+    let index = try ProfileCatalog(root: root, validateAllHomes: false)
+    let previous = catalog?.activeID
+    for (id, store) in stores where !index.profiles.contains(where: { $0.id == id }) {
+      store.retireProfile()
+      _ = store.services.retireProfile()
+      stores[id] = nil
+    }
+    for profile in index.profiles where stores[profile.id] == nil && reply.states[profile.id] != nil {
+      stores[profile.id] = try open(profile, in: index)
+    }
+    catalog = index
+    error = reply.problem
+    if previous != index.activeID, let active, !active.bots.isEmpty { active.navigate(.chat, push: false) }
+  }
+
   func load() {
     do {
+      if let runtime {
+        let reply = try runtime.connect()
+        try reloadMirrors(reply)
+        apply(reply)
+        return
+      }
       let index = try catalog ?? ProfileCatalog(root: root, validateAllHomes: false)
       var activeProblem: String?
       for profile in index.profiles where stores[profile.id] == nil {
@@ -49,7 +75,7 @@ final class ProfileController: ObservableObject {
 
   private func open(_ profile: ProfileRecord, in index: ProfileCatalog) throws -> Store {
     let home = try index.home(for: profile)
-    let store = Store(home: home, profile: profile, opensMainChat: true, readUsage: readUsage,
+    let store = Store(home: home, runtime: runtime, profile: profile, opensMainChat: true, readUsage: readUsage,
                       executable: executable)
     guard store.readable else { throw MantaError(store.error ?? "設定を読み込めません。") }
     store.profiles = self
@@ -57,6 +83,7 @@ final class ProfileController: ObservableObject {
   }
 
   func select(_ id: String) throws {
+    if runtime != nil { try remote(.select(id)); return }
     guard var updated = catalog, let profile = updated.profiles.first(where: { $0.id == id })
     else { throw MantaError("プロフィールの保存先を確認できません。") }
     let store = try stores[id] ?? open(profile, in: updated)
@@ -68,6 +95,7 @@ final class ProfileController: ObservableObject {
   }
 
   func create(name: String, symbol: String) throws {
+    if runtime != nil { try remote(.create(name, symbol)); return }
     guard var updated = catalog else { throw MantaError("プロフィール一覧を読み込めません。") }
     _ = try updated.create(name: name, symbol: symbol)
     catalog = updated
@@ -75,6 +103,7 @@ final class ProfileController: ObservableObject {
   }
 
   func update(id: String, name: String, symbol: String) throws {
+    if runtime != nil { try remote(.update(id, name, symbol)); return }
     guard var updated = catalog else { throw MantaError("プロフィール一覧を読み込めません。") }
     try updated.update(id: id, name: name, symbol: symbol)
     catalog = updated
@@ -86,6 +115,7 @@ final class ProfileController: ObservableObject {
 
   func deleteCurrent(id: String, switchingTo next: String?,
                      trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws {
+    if runtime != nil { try remote(.delete(id, next)); return }
     guard var updated = catalog, updated.activeID == id, let store = active,
           next == replacement?.id else {
       throw MantaError("切り替え先のプロフィールを確認してください。")
@@ -113,6 +143,7 @@ final class ProfileController: ObservableObject {
   }
 
   func stop() {
+    guard runtime == nil else { return }
     for store in stores.values {
       for key in Array(store.turns.keys) { store.cancel(key) }
       store.save()

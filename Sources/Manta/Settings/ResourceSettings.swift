@@ -252,11 +252,9 @@ struct ResourceSettings: View {
   }
 
   private func savePreferences(_ change: (inout ResourcePreferences) -> Void) throws {
-    var updated = store.library
     var settings = preferences
     change(&settings)
-    updated.resources = settings
-    guard store.saveSettings(updated) else { throw MantaError("接続の有効状態を保存できませんでした。") }
+    guard store.saveResources(settings) else { throw MantaError("接続の有効状態を保存できませんでした。") }
   }
 
   private func setServer(_ id: String, _ on: Bool) {

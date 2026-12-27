@@ -99,7 +99,7 @@ struct Message: Codable, Identifiable, Hashable {
   var children: [NativeChild]? = nil
 }
 
-struct MessageReply: Equatable {
+struct MessageReply: Codable, Equatable {
   let id: String
   let role: String
   let excerpt: String
@@ -154,7 +154,7 @@ struct Approval: Identifiable {
     case permission(key: String, nonce: String, reply: (Int?) -> Void)
   }
 
-  let id = UUID()
+  var id = UUID()
   var botID: String
   var jobID: String?
   var detail: String

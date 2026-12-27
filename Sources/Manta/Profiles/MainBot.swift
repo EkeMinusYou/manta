@@ -56,7 +56,7 @@ extension Store {
     }
     var updated = library
     updated.mainBotID = id
-    guard saveSettings(updated) else { return false }
+    guard runtime != nil ? forward(.setMainBot(id)) : saveSettings(updated) else { return false }
     if page.personal {
       jobFocus = nil
       focusedApprovalID = nil

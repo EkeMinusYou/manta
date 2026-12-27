@@ -12,7 +12,7 @@ extension Date {
   var workTimestamp: String { workDay + " " + workTime }
 }
 
-enum DeskPage: Hashable {
+enum DeskPage: Codable, Hashable {
   case dashboard, chat, requests, request(String), schedules, schedule(String)
   case profile, conversation, approvals
   case reviews, replies, waiting, services, external(String)

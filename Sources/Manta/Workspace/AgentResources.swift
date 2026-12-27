@@ -90,10 +90,15 @@ extension Store {
   }
 
   func updateResources(_ change: (inout ResourcePreferences) -> Void) {
-    var updated = library
     var preferences = library.resources ?? ResourcePreferences()
     change(&preferences)
+    _ = saveResources(preferences)
+  }
+
+  func saveResources(_ preferences: ResourcePreferences) -> Bool {
+    if runtime != nil { return forward(.resources(preferences)) }
+    var updated = library
     updated.resources = preferences
-    _ = saveSettings(updated)
+    return saveSettings(updated)
   }
 }

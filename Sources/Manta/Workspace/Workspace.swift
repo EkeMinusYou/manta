@@ -260,7 +260,7 @@ enum Workspace {
     }
 }
 
-enum WorktreeCleanupOutcome: Equatable {
+enum WorktreeCleanupOutcome: Codable, Equatable {
     case notWorktree
     case eligible
     case kept(String)

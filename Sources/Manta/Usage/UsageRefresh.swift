@@ -16,6 +16,7 @@ extension Store {
   }
 
   func replaceLegacyGo(_ old: Account, for botID: String, with link: CLILink) throws {
+    if runtime != nil { try invoke(.replaceLegacyGo(old, botID, link)); return }
     guard selected == botID, canReplaceLegacyGo(old), link.sharesOpenCode,
       let index = bots.firstIndex(where: { $0.id == botID })
     else { throw MantaError("Bot の利用許可を確認してください。") }

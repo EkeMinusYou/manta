@@ -77,6 +77,10 @@ extension Store {
   }
 
   func command(_ name: String, argument: String, bot: Bot) throws {
+    if runtime != nil, name != "/context", !(name == "/goal" && argument.isEmpty) {
+      try invoke(.command(name, argument, bot))
+      return
+    }
     let id = bot.id
     if name == "/context" {
       guard argument.isEmpty else { throw MantaError("/context に引数は不要です。") }
@@ -128,6 +132,7 @@ extension Store {
 
   func startGoal(_ input: String, bot: Bot, projects: [Project] = [], origin: String? = nil,
                  waiting: String? = nil) throws {
+    if runtime != nil { try invoke(.startGoal(input, bot, projects)); return }
     var goal = try BotGoal(input, choice: bot.main)
     let account = try library.account(bot.main, for: bot.id, home: home)
     guard executable(account.provider) != nil, library.conversation(bot.id) == bot,
@@ -153,6 +158,7 @@ extension Store {
   }
 
   func controlTask(_ key: String, _ action: String, instruction: String = "") throws {
+    if runtime != nil { try invoke(.controlTask(key, action, instruction)); return }
     guard var goal = library.goals?[key], goal.state == .running || goal.state == .paused else { return }
     let owner = goal.owner ?? key
     switch action {
@@ -181,6 +187,7 @@ extension Store {
   }
 
   func stopWork(_ key: String) {
+    if runtime != nil { forward(.stopWork(key)); return }
     for item in pending where item.workID == key { answer(item, nil) }
     for turn in Array(turns.values) where turn.requestKey == key ||
       library.jobs.contains(where: { $0.id == turn.jobID && $0.requestKey == key }) {

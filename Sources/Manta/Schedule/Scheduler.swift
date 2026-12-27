@@ -105,7 +105,7 @@ struct AutomationRun: Codable, Identifiable {
     var workID: String { "run/" + id }
 }
 
-private struct ScheduleState: Codable {
+struct ScheduleState: Codable {
     var automations: [Automation] = []
     var runs: [AutomationRun] = []
     var upkeepDates: [String: Date] = [:]
@@ -113,7 +113,7 @@ private struct ScheduleState: Codable {
 
 @MainActor
 final class Scheduler: ObservableObject {
-    @Published private var state: ScheduleState
+    @Published private(set) var state: ScheduleState
     @Published private(set) var error: String?
     private let directory: URL
     private let file: URL
@@ -122,9 +122,21 @@ final class Scheduler: ObservableObject {
     var automations: [Automation] { state.automations }
     var runs: [AutomationRun] { state.runs }
 
-    init(home: URL) {
+    weak var mirror: Store?
+
+    func reflect(_ value: ScheduleState, problem: String?) {
+        state = value
+        error = problem
+    }
+
+    init(home: URL, mirrorOnly: Bool = false) {
         directory = home.appendingPathComponent("automations", isDirectory: true)
         file = directory.appendingPathComponent("schedule.json")
+        if mirrorOnly {
+            state = ScheduleState()
+            readable = false
+            return
+        }
         do {
             var saved: ScheduleState
             do {
@@ -136,7 +148,7 @@ final class Scheduler: ObservableObject {
             let interrupted = saved.runs.contains { $0.finishedAt == nil }
             for index in saved.runs.indices where saved.runs[index].finishedAt == nil {
                 saved.runs[index].finishedAt = Date()
-                saved.runs[index].result = "アプリ終了により中断しました"
+                saved.runs[index].result = "Runtime の終了により中断しました"
                 saved.runs[index].outcome = .interrupted
             }
             state = saved
@@ -219,6 +231,7 @@ final class Scheduler: ObservableObject {
     }
 
     func remove(_ id: String) {
+        if let mirror { mirror.forward(.removeSchedule(id)); return }
         var updated = state
         updated.automations.removeAll { $0.id == id }
         persist(updated)

@@ -70,7 +70,7 @@ struct Library: Codable {
           library.jobs[i].log += "\n保留していた追加指示は未実行です。"
           library.jobs[i].queued = []
         }
-        library.jobs[i].log += "\nアプリ終了により中断しました。"
+        library.jobs[i].log += "\nRuntime の終了により中断しました。"
       }
       return library
     }

@@ -2,7 +2,16 @@ import SwiftUI
 import ImageIO
 import UniformTypeIdentifiers
 
-struct ChatImage: Identifiable {
+struct ChatImage: Identifiable, Codable {
+  init(from decoder: Decoder) throws {
+    try self.init(data: decoder.singleValueContainer().decode(Data.self))
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(png)
+  }
+
   let id = UUID()
   let png: Data
   let thumbnail: NSImage
@@ -101,12 +110,12 @@ struct ChatAttachments: View {
     if let queue = store.outbox[store.selected], let first = queue.first {
       HStack {
         Label("送信待ち \(queue.count)件", systemImage: "clock").fixedSize()
-        Text(verbatim: first.text.isEmpty ? "画像 \(first.images.count)枚" : first.text).lineLimit(1)
+        Text(verbatim: first.text.isEmpty ? "画像 \(first.queuedImageCount ?? first.images.count)枚" : first.text).lineLimit(1)
         Spacer(minLength: 0)
         if !store.busy {
           Button("再送") { store.sendNext(store.selected) }.mantaButtonStyle(.manta(.link))
         }
-        Button { store.outbox[store.selected]?.removeFirst() } label: {
+        Button { store.discardQueued(first.id) } label: {
           Image(systemName: "xmark")
         }.mantaButtonStyle(PanelButton()).help("先頭の送信を取り消す")
       }.foregroundStyle(Color.mantaMuted)

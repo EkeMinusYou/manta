@@ -1,6 +1,6 @@
 import Foundation
 
-struct UsageWindow: Identifiable, Equatable, Sendable {
+struct UsageWindow: Codable, Identifiable, Equatable, Sendable {
   let id: String
   let label: String
   var group: String? = nil
@@ -13,7 +13,7 @@ struct UsageWindow: Identifiable, Equatable, Sendable {
   }
 }
 
-struct UsageTokens: Equatable, Sendable {
+struct UsageTokens: Codable, Equatable, Sendable {
   var input: Int?
   var output: Int?
   var cacheRead: Int?
@@ -22,7 +22,7 @@ struct UsageTokens: Equatable, Sendable {
   var contextLimit: Int?
 }
 
-struct UsageReading: Equatable, Sendable {
+struct UsageReading: Codable, Equatable, Sendable {
   var windows: [UsageWindow] = []
   var plan: String?
   var credits: String?

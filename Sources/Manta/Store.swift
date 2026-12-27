@@ -7,6 +7,11 @@ enum AppSheet: Identifiable {
 
 @MainActor
 final class Store: ObservableObject {
+  let runtime: RuntimeSocket?
+  var runtimeRevision = UUID()
+  var runtimeGeneration = UUID()
+  var messageIDs = [String: String]()
+  var lastRuntimeError: String?
   let home: URL
   let profileID: String?
   weak var profiles: ProfileController?
@@ -113,19 +118,24 @@ final class Store: ObservableObject {
   var upkeepResult: String { library.upkeep[selected] ?? "" }
 
   init(
-    home: URL, profile: ProfileRecord? = nil, opensMainChat: Bool = false, readUsage: UsageReader? = nil,
+    home: URL, runtime: RuntimeSocket? = nil, profile: ProfileRecord? = nil, opensMainChat: Bool = false, readUsage: UsageReader? = nil,
     executable: @escaping (Provider) -> URL? = Workspace.executable
   ) {
     self.executable = executable
     self.readUsage = readUsage
     self.home = home
+    self.runtime = runtime
     profileID = profile?.id
-    scheduler = Scheduler(home: home)
+    scheduler = Scheduler(home: home, mirrorOnly: runtime != nil)
     services = ServiceHub(home: home, profile: profile)
     do {
       appearance = try DisplayPreferences.load(home)
     } catch {
       self.error = "外観を読み込めません。既定の表示で起動します。\n" + error.localizedDescription
+    }
+    if runtime != nil {
+      scheduler.mirror = self
+      return
     }
     do {
       var loaded = try Library.load(home)
@@ -163,7 +173,7 @@ final class Store: ObservableObject {
     historyIndex = nil
   }
 
-  func save() { attempt { try library.save(home) } }
+  func save() { guard runtime == nil else { return }; attempt { try library.save(home) } }
 
   func setAppearance(_ value: DisplayPreferences) {
     guard value != appearance else { return }
@@ -196,7 +206,8 @@ final class Store: ObservableObject {
   }
 
   func saveSettings(_ updated: Library) -> Bool {
-    attempt {
+    guard runtime == nil else { return false }
+    return attempt {
       try updated.save(home)
       library = updated
     }
@@ -237,6 +248,11 @@ final class Store: ObservableObject {
 
   @discardableResult
   func addBot(_ name: String, accountID: String = "", open: Bool = true) -> Bot? {
+    if runtime != nil {
+      guard forward(.addBot(name, accountID)), let bot = bots.last else { return nil }
+      if open { showCreatedBot(bot.id) }
+      return bot
+    }
     var created: Bot?
     attempt {
       let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -260,20 +276,25 @@ final class Store: ObservableObject {
       library = updated
       created = bot
       guard open else { return }
-      if !showsSettings { navigate(.conversation, botID: id, push: false) }
-      else if selected.isEmpty && page == .conversation { selected = id }
-      if showsSettings {
-        settingsBotID = id
-        settingsPage = .bot
-        settingsBotTab = .basics
-      }
-      sheet = nil
+      showCreatedBot(id)
     }
     return created
   }
 
+  private func showCreatedBot(_ id: String) {
+    if !showsSettings { navigate(.conversation, botID: id, push: false) }
+    else if selected.isEmpty && page == .conversation { selected = id }
+    if showsSettings {
+      settingsBotID = id
+      settingsPage = .bot
+      settingsBotTab = .basics
+    }
+    sheet = nil
+  }
+
   @discardableResult
   func saveBot(_ updated: Bot, adding projects: [Project] = []) -> Bool {
+    if runtime != nil { return forward(.saveBot(updated, projects)) }
     guard let index = bots.firstIndex(where: { $0.id == updated.id }) else {
       error = "Bot が見つかりません。"
       return false
@@ -362,6 +383,7 @@ final class Store: ObservableObject {
   }
 
   func addAccount(_ account: Account) {
+    if runtime != nil { forward(.addAccount(account)); return }
     attempt {
       if let link = account.link {
         guard account.provider == link.provider, !accounts.contains(where: {
@@ -401,6 +423,7 @@ final class Store: ObservableObject {
 
   @discardableResult
   func addProject(_ url: URL) -> Bool {
+    if runtime != nil { return forward(.addProject(url)) }
     let project = Project(folder: url)
     guard profiles?.manages(project) != true else {
       error = "Manta のデータフォルダはプロジェクトに指定できません。"
@@ -418,6 +441,7 @@ final class Store: ObservableObject {
 
   @discardableResult
   func removeProject(_ project: Project) -> Bool {
+    if runtime != nil { return forward(.removeProject(project)) }
     if worktreeCleanupLock?.job.project == project {
       error = "worktree の整理が終わってから登録を解除してください。"
       return false
@@ -532,6 +556,7 @@ final class Store: ObservableObject {
       library.conversation(id).map { AnswerAuthor(name: $0.name, choice: choice) }
     }
     try history(id).append(message, author: author)
+    messageIDs[id] = message.id
     latest[id] = String(text.prefix(120))
     if selected == id {
       if sourceMessageID == nil {
@@ -555,6 +580,7 @@ final class Store: ObservableObject {
     }
   }
   func saveNote(_ value: String, isSoul: Bool, baseline: String) {
+    if runtime != nil { forward(.saveNote(value, isSoul, baseline)); return }
     attempt {
       guard !busy else { throw MantaError("応答が終わってから保存してください。") }
       let h = try history(selected)
@@ -570,6 +596,7 @@ final class Store: ObservableObject {
   }
   func tidy() { tidy(selected) }
   func tidy(_ id: String) {
+    if runtime != nil { forward(.tidy(id)); return }
     attempt {
       let result = try history(id).tidy()
       library.upkeep[id] = Date().formatted() + "  " + result
@@ -578,7 +605,7 @@ final class Store: ObservableObject {
     }
   }
   func tick() {
-    guard readable else { return }
+    guard runtime == nil, readable else { return }
     advanceGoals()
     tickWorktreeCleanup()
     scheduler.tick(

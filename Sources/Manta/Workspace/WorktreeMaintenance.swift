@@ -24,13 +24,13 @@ struct WorktreeCleanupReport: Codable, Equatable {
   let removedCount: Int
 }
 
-struct WorktreeCleanupRow: Identifiable {
+struct WorktreeCleanupRow: Codable, Identifiable {
   let job: Job
   let outcome: WorktreeCleanupOutcome
   var id: String { job.id }
 }
 
-enum WorktreeCleanupActivity: Equatable {
+enum WorktreeCleanupActivity: Codable, Equatable {
   case preview, manual, automatic
 }
 
@@ -126,6 +126,7 @@ extension Store {
 
   @discardableResult
   func setWorktreeCleanupPolicy(_ value: WorktreeCleanupPolicy) -> Bool {
+    if runtime != nil { return forward(.setWorktreeCleanupPolicy(value)) }
     let policy = value.normalized
     guard worktreeCleanupPolicy != policy else { return true }
     let wasEnabled = worktreeCleanupPolicy.enabled
@@ -146,12 +147,14 @@ extension Store {
   }
 
   func previewWorktreeCleanup(now: Date = .now) async {
+    if runtime != nil { forward(.previewWorktreeCleanup); return }
     guard worktreeCleanupActivity == nil else { return }
     worktreeCleanupActivity = .preview
     await runWorktreeCleanup(.preview, now: now)
   }
 
   func cleanWorktrees(confirmedIDs: Set<String>, now: Date = .now) async {
+    if runtime != nil { forward(.cleanWorktrees(confirmedIDs)); return }
     guard worktreeCleanupActivity == nil else { return }
     let confirmed = worktreeCleanupRows.filter {
       confirmedIDs.contains($0.id) && $0.outcome == .eligible

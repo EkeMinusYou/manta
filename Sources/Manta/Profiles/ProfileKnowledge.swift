@@ -1,6 +1,6 @@
 import Foundation
 
-enum SharedNote: String, CaseIterable, Identifiable {
+enum SharedNote: String, Codable, CaseIterable, Identifiable {
   case soul = "SOUL.md"
   case memory = "MEMORY.md"
   var id: Self { self }
@@ -49,6 +49,7 @@ struct ProfileKnowledge: Equatable {
 
 extension Store {
   func saveSharedNote(_ text: String, note: SharedNote, expecting baseline: String) throws {
+    if runtime != nil { try invoke(.saveSharedNote(text, note, baseline)); return }
     guard turns.isEmpty else { throw MantaError("このプロフィールの作業が終わってから保存してください。") }
     try ProfileKnowledge.check(note, in: home, expecting: baseline)
     guard !text.utf8.elementsEqual(baseline.utf8) else { return }

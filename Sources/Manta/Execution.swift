@@ -1,6 +1,8 @@
 import Foundation
 
-struct OutgoingChat {
+struct OutgoingChat: Codable {
+  var id = UUID()
+  var queuedImageCount: Int?
   let text: String
   let images: [ChatImage]
   let reply: MessageReply?
@@ -17,6 +19,17 @@ extension Store {
     if ["/goal", "/plan", "/context", "/compact"].contains(name) {
       guard draftImages.isEmpty, reply == nil else { error = "コマンドは画像・引用を外して実行してください。"; return }
       if attempt({ try command(name, argument: argument, bot: bot) }) { draft = "" }
+      return
+    }
+    if runtime != nil {
+      let message = OutgoingChat(text: draft, images: draftImages, reply: reply, choice: bot.main)
+      if forward(.send(message, interrupt, queue)) {
+        draft = ""
+        draftImages = []
+        reply = nil
+        if page == .dashboard { navigate(.chat) }
+        if sourceMessageID != nil { restoreRecent() }
+      }
       return
     }
     if name == "/queue" || name == "/steer" {
@@ -48,6 +61,10 @@ extension Store {
   }
 
   func sendNext(_ id: String) {
+    if runtime != nil {
+      if let first = outbox[id]?.first { forward(.sendNext(id, first.id)) }
+      return
+    }
     guard turns[id] == nil, let next = outbox[id]?.first else { return }
     guard next.choice == library.conversation(id)?.main else {
       error = "送信待ちの間に Bot の設定が変わりました。元の設定に戻すか、送信を取り消してください。"
@@ -76,6 +93,7 @@ extension Store {
 
   @discardableResult
   func requestWork(_ request: String, projectIDs: Set<String>, for owner: String? = nil) -> Bool {
+    if runtime != nil { return forward(.requestWork(request, projectIDs, owner)) }
     let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty, let bot = bots.first(where: { $0.id == (owner ?? selected) }) else {
       return false
@@ -199,6 +217,7 @@ extension Store {
   }
 
   func followUp(_ id: String, _ text: String) {
+    if runtime != nil { forward(.followUp(id, text)); return }
     guard let job = jobs.first(where: { $0.id == id }),
       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return }
@@ -430,6 +449,7 @@ extension Store {
   }
 
   func answer(_ approval: Approval, _ index: Int?) {
+    if runtime != nil { forward(.answer(approval.id, index)); return }
     guard let i = pending.firstIndex(where: { $0.id == approval.id }) else { return }
     let item = pending[i]
     if let index, !item.options.indices.contains(index) { return }
@@ -485,6 +505,7 @@ extension Store {
   func stop() { cancel(selected) }
   func stopJob(_ id: String) { cancel(id) }
   func cancel(_ key: String) {
+    if runtime != nil { forward(.cancel(key)); return }
     turns[key]?.cancelled = true
     turns[key]?.run.cancel()
     for item in pending where item.turnKey == key { answer(item, nil) }

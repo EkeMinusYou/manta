@@ -1,10 +1,23 @@
 import SwiftUI
 
 @main
+enum MantaEntry {
+  static let home = FileManager.default.homeDirectoryForCurrentUser
+  static let root = home.appendingPathComponent(".manta")
+  static let skills = home.appendingPathComponent(".agents/skills")
+
+  @MainActor static func main() throws {
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--manta-runtime" {
+      try RuntimeHost.run(root: root, source: URL(fileURLWithPath: CommandLine.arguments[2]), skills: skills)
+    }
+    MantaApp.main()
+  }
+}
+
 struct MantaApp: App {
   @StateObject private var profiles = ProfileController(
-    root: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"),
-    skillDirectory: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agents/skills"),
+    root: MantaEntry.root, runtime: RuntimeSocket(root: MantaEntry.root),
+    skillDirectory: MantaEntry.skills,
     readUsage: { try QuotaReader.read($0, home: $1, executable: $2) })
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
 
@@ -157,6 +170,7 @@ private struct ErrorAlert: ViewModifier {
 final class Delegate: NSObject, NSApplicationDelegate {
   private var profiles: ProfileController?
   private var timer: Timer?
+  private var refresh: Timer?
   private var inputMonitor: Any?
 
   func start(_ profiles: ProfileController) {
@@ -175,6 +189,9 @@ final class Delegate: NSObject, NSApplicationDelegate {
       store.zoom(action)
       return nil
     }
+    refresh = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+      Task { @MainActor in await profiles.pollRuntime() }
+    }
     profiles.tick(refreshServices: true)
     timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
       Task { @MainActor in profiles.tick(refreshServices: NSApp.isActive) }
@@ -185,6 +202,6 @@ final class Delegate: NSObject, NSApplicationDelegate {
   func applicationWillTerminate(_ notification: Notification) {
     if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
     timer?.invalidate()
-    profiles?.stop()
+    refresh?.invalidate()
   }
 }

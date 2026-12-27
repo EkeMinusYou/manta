@@ -133,8 +133,8 @@ private struct ConversationResponse {
   private typealias UTF8View = String.UTF8View.SubSequence
 }
 
-struct ToolStep: Equatable {
-  enum State: Equatable {
+struct ToolStep: Codable, Equatable {
+  enum State: Codable, Equatable {
     case started, completed, failed, activity
   }
 

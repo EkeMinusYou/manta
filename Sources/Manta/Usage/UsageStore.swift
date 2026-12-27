@@ -1,8 +1,8 @@
 import Combine
 import Foundation
 
-struct AccountUsage {
-  enum State: Equatable {
+struct AccountUsage: Codable {
+  enum State: Codable, Equatable {
     case idle
     case loading(UUID)
     case ready
@@ -34,7 +34,7 @@ struct AccountUsage {
   }
 }
 
-struct TurnUsage {
+struct TurnUsage: Codable {
   let jobID: String?
   let tokens: UsageTokens
   let date: Date
@@ -43,7 +43,15 @@ struct TurnUsage {
 @MainActor
 final class UsageStore: ObservableObject {
   @Published private(set) var accounts: [String: AccountUsage] = [:]
-  @Published private var turns: [String: [String: TurnUsage]] = [:]
+  @Published private(set) var turns: [String: [String: TurnUsage]] = [:]
+
+  func reflect(_ values: [String: AccountUsage], turns: [String: [String: TurnUsage]]) {
+    self.turns = turns
+    for (id, value) in values where accounts[id]?.loading != true &&
+      (accounts[id]?.updatedAt ?? .distantPast) < (value.updatedAt ?? .distantPast) {
+      accounts[id] = value
+    }
+  }
 
   func lastTurn(for accountID: String, botID: String) -> TurnUsage? {
     turns[botID]?[accountID]

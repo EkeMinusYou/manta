@@ -1,0 +1,93 @@
+import Foundation
+
+// Headless client for check-runtime.sh. Never opens a window or the user's profile.
+@main @MainActor
+enum RuntimeProbe {
+  static func main() async throws {
+    let args = CommandLine.arguments
+    let base = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MANTA_TEST_ROOT"]!)
+    let root = base.appendingPathComponent("home")
+    if args[1] == "initialize" {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: args[2])
+      process.arguments = CodexAuthentication.arguments(linked: false)
+      process.currentDirectoryURL = base
+      process.environment = [
+        "PATH": Workspace.searchPath, "HOME": base.path, "CODEX_HOME": base.path,
+      ]
+      let wire = AgentWire(process: process)
+      try process.run()
+      defer {
+        wire.close()
+        if process.isRunning { process.terminate() }
+      }
+      try CodexAuthentication.initialize(wire, authentication: nil)
+      print("Initialized the installed Codex CLI with an empty account.")
+      return
+    }
+    if args[1] == "--manta-runtime" {
+      try RuntimeHost.run(root: root, source: URL(fileURLWithPath: args[2]), skills: nil)
+    }
+    let socket = RuntimeSocket(root: root)
+    let profiles = ProfileController(root: root, runtime: socket)
+    guard let store = profiles.active else { throw MantaError(profiles.error ?? "No profile") }
+    let pid = try socket.exchange(RuntimeRequest(operation: .poll)).pid
+    let pidFile = root.appendingPathComponent("pid")
+    if args[1] == "start" {
+      try String(pid).write(to: pidFile, atomically: true, encoding: .utf8)
+      let account = Account(provider: .codex, name: "fixture")
+      store.addAccount(account)
+      guard store.setChatChoice(account.chatDefault) else {
+        throw MantaError(store.error ?? "Account")
+      }
+      store.draft = "fixture"
+      store.send()
+      guard store.busy else { throw MantaError(store.error ?? "Turn did not start") }
+      kill(getpid(), SIGKILL)
+    }
+    guard String(pid) == (try String(contentsOf: pidFile, encoding: .utf8)) else {
+      throw MantaError("Runtime was replaced")
+    }
+    if args[1] == "schedule" {
+      let folder = base.appendingPathComponent("work", isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+      let project = Project(folder: folder)
+      guard var bot = store.bot else { throw MantaError("Missing bot") }
+      bot.projectIDs = [project.id]
+      guard store.saveBot(bot, adding: [project]) else {
+        throw MantaError(store.error ?? "Assignment")
+      }
+      store.navigate(.schedules)
+      let entry = Automation(
+        botID: bot.id, name: "test", prompt: "scheduled worker",
+        project: project, startsAt: Date().addingTimeInterval(-120))
+      guard store.saveSchedule(entry) else { throw MantaError(store.error ?? "Schedule") }
+      return
+    }
+    if args[1] == "worker" {
+      guard store.scheduler.runs.count == 1, store.scheduler.runs.first?.outcome == .completed,
+        store.jobs.count == 1, store.jobs.first?.status == "完了"
+      else {
+        throw MantaError(store.scheduler.runs.first?.result ?? "Worker did not finish")
+      }
+      return
+    }
+    for _ in 0..<100 {
+      await profiles.pollRuntime()
+      if args[1] == "pending", store.busy, !store.pending.isEmpty { return }
+      if args[1] == "approve", let item = store.pending.first {
+        guard store.busy else { throw MantaError("Missing turn") }
+        store.answer(item, 0)
+        guard store.pending.isEmpty else { throw MantaError(store.error ?? "Approval") }
+        return
+      }
+      if args[1] == "result", !store.busy, store.messages.last?.text == "done",
+        store.messages.filter({ $0.role == "user" }).count == 1
+      {
+        return
+      }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    throw MantaError(store.error ?? "Missing expected state: \(store.messages.map(\.text))")
+  }
+}

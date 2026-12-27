@@ -62,7 +62,7 @@ struct ScheduleTests {
             reopened.tick(bots: [bot], now: now, run: { _, _, _ in
                 Issue.record("A previously dispatched reservation must not repeat")
             }, upkeep: { _ in })
-            #expect(reopened.runs.first?.result == "アプリ終了により中断しました")
+            #expect(reopened.runs.first?.result == "Runtime の終了により中断しました")
         }
     }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-struct Assignment: Equatable, Identifiable {
+struct Assignment: Codable, Equatable, Identifiable {
   let botID: String
   let project: Project
   let choice: Choice
@@ -8,7 +8,7 @@ struct Assignment: Equatable, Identifiable {
 }
 
 // The model can suggest a task and a project. Only Manta can resolve a destination.
-struct Handoff {
+struct Handoff: Codable {
   let origin: String
   let projectHint: String
   let instructions: String
@@ -46,6 +46,7 @@ extension Store {
 
   @discardableResult
   func confirmHandoff(_ approvalID: UUID, assignment: Assignment, task: String) -> Bool {
+    if runtime != nil { return forward(.confirmHandoff(approvalID, assignment, task)) }
     guard let index = pending.firstIndex(where: { $0.id == approvalID }),
       let handoff = pending[index].handoff, handoff.choices.contains(assignment),
       assignments.contains(assignment)
@@ -75,6 +76,15 @@ extension Store {
   }
 
   func returnHandoff(_ id: UUID, text: String? = nil) {
+    if runtime != nil {
+      if let item = pending.first(where: { $0.id == id }), let handoff = item.handoff,
+         forward(.returnHandoff(id)) {
+        appendDraft(text ?? handoffText[id] ?? handoff.instructions, to: item.botID)
+        handoffText[id] = nil
+        handoffTargets[id] = nil
+      }
+      return
+    }
     guard let index = pending.firstIndex(where: { $0.id == id }),
       let handoff = pending[index].handoff else { return }
     let approval = pending.remove(at: index)
