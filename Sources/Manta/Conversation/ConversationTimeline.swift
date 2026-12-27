@@ -87,13 +87,25 @@ struct ConversationTimeline: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .onAppear { store.markConversationRead() }
-    .overlay(alignment: .bottom) {
+    .overlay(alignment: .bottomTrailing) {
       if !pinned && store.sourceMessageID == nil {
         Button {
           position.scrollTo()
         } label: {
-          Label("最新へ", systemImage: "arrow.down")
-        }.mantaButtonStyle(.manta(.secondary)).padding(.bottom, 12)
+          Image(systemName: "arrow.down")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Color.mantaMuted)
+            .frame(width: 28, height: 28)
+            .background(Color.mantaSurface, in: Circle())
+            .overlay(Circle().strokeBorder(Color.mantaLine))
+            .frame(width: 36, height: 36)
+            .contentShape(Circle())
+        }
+        .mantaButtonStyle(.plain)
+        .accessibilityLabel("最新へ")
+        .help("最新へ")
+        .padding(.trailing, 14)
+        .padding(.bottom, 8)
       }
     }
   }

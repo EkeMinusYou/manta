@@ -683,7 +683,10 @@ enum Preview {
 
   static func codeExamples(home: URL, bot: Bot, account: Account) throws {
     let names = CommandLine.arguments.dropFirst()
-    if !names.isEmpty && !names.contains(where: { $0.hasPrefix("syntax-") || $0.hasPrefix("code-") }) { return }
+    let prefixes = ["syntax-", "code-", "reading-", "transcript-", "jump-latest"]
+    if !names.isEmpty && !names.contains(where: { name in prefixes.contains { name.hasPrefix($0) } }) {
+      return
+    }
     let store = Store(home: home, executable: { _ in nil })
     store.library = Library(bots: [bot], accounts: [account], projects: [])
     _ = try store.library.prepareMainBot()
@@ -730,6 +733,8 @@ enum Preview {
         text: "記録 \(index)\n" + (index.isMultiple(of: 6) ? sample : "対象の範囲を確認しました。"))
     }
     try render(ContentView(), store, "transcript-bottom", 1280, 820)
+    try render(ContentView(), store, "jump-latest", 1280, 820)
+    try render(ContentView(), store, "jump-latest-compact", 860, 600, dark: true)
     store.sourceMessageID = store.messages[109].id
     try render(ContentView(), store, "transcript-source", 860, 600, dark: true)
     store.sourceMessageID = nil
@@ -788,6 +793,20 @@ enum Preview {
     defer { window.contentView = nil }
     host.frame = frame
     host.layoutSubtreeIfNeeded()
+    if name.hasPrefix("jump-latest") {
+      func transcript(_ view: NSView) -> TranscriptViewport? {
+        if let scroll = view as? TranscriptViewport { return scroll }
+        for child in view.subviews {
+          if let result = transcript(child) { return result }
+        }
+        return nil
+      }
+      guard let scroll = transcript(host) else { throw MantaError("会話が見つかりません。") }
+      let clip = scroll.contentView
+      clip.scroll(to: CGPoint(x: 0, y: max(0, clip.bounds.minY - 360)))
+      scroll.reflectScrolledClipView(clip)
+      host.layoutSubtreeIfNeeded()
+    }
     let deferred = name.hasPrefix("search") || name.hasPrefix("syntax-") || name.hasPrefix("code")
     RunLoop.main.run(until: Date().addingTimeInterval(deferred ? 0.4 : 0.08))
     host.layoutSubtreeIfNeeded()
