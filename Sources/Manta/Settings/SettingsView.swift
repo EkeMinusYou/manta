@@ -178,12 +178,13 @@ struct SettingsView: View {
             .mantaButtonStyle(PanelButton()).accessibilityLabel("新しい Bot")
             .help("新しい Bot（⌘N）").keyboardShortcut("n")
           }.padding(.leading, 12).padding(.trailing, 5)
+          VStack(spacing: compact ? 1 : 4) {
+            ForEach(store.sidebarBots, id: \.element.id) { index, bot in
+              botRow(bot, index: index)
+            }
+          }.padding(.vertical, 3)
         }
-        LazyVStack(spacing: compact ? 1 : 4) {
-          ForEach(store.sidebarBots, id: \.element.id) { index, bot in
-            botRow(bot, index: index)
-          }
-        }.padding(.vertical, 3)
+        .fixedSize(horizontal: false, vertical: true)
       }.padding(.bottom, 12)
     }
     .padding(.horizontal, 12)

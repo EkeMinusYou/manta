@@ -55,6 +55,20 @@ extension Preview {
                work, "profile-sidebar-compact", 200, 600, dark: true)
     try render(SettingsView(), work, "profile-settings-wide", 1120, 740)
     try render(SettingsView(), work, "profile-settings-compact", 860, 600, dark: true)
+
+    var preferences = work.appearance
+    preferences.sidebarWidth = 354
+    work.setAppearance(preferences)
+    work.library.bots[0].name = "Machine Reliability Engineer"
+    work.library.bots[1].name = "Manta Developer"
+    work.openBotChat("qa")
+    work.openSettings()
+    try render(ContentView(), work, "profile-bot-wide", 1280, 780, dark: true)
+    try render(ContentView(), work, "profile-bot-compact", 860, 600, dark: true)
+    for index in 1...15 {
+      work.library.bots.append(Bot(id: "fixture-\(index)", name: "担当 \(index)"))
+    }
+    try render(ContentView(), work, "profile-bot-scroll", 1120, 700, dark: true)
   }
 
   static func teamExamples(home: URL) throws {
