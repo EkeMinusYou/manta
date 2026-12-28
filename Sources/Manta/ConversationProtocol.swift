@@ -292,7 +292,11 @@ extension Turn {
     let reservation = scheduled == nil ? """
       If the user asks to schedule future work, including repeating something discussed earlier, use the conversation to write a self-contained task that can run without this chat. Ask about missing timing or scope. When clear, propose one reservation for review without claiming it is already scheduled:
       \(prefix){"schedule":{"name":"short label","prompt":"self-contained instructions for each run","start":"yyyy-MM-dd HH:mm","recurrence":"once"}}
-      The start is the first future occurrence in the local time zone. Recurrence must be exactly once, daily, weekdays, or weekly. Optional schedule.owner is a bot name only if explicitly supplied by the user. Do not add project, task or resultTitle for a reservation. Do not include private notes or secrets. The schedule is only a draft until the user saves it. For existing schedules, direct them to スケジュール to review and edit.
+      For once, daily, weekdays, or weekly use the first future local occurrence as start.
+      For other repeating schedules use recurrence "cron:<minute> <hour> <day-of-month> <month> <weekday>" with numeric fields, *, lists, ranges and steps (Sunday 0, Monday 1). Use start "next" for the next match, or an explicit future local start as a lower bound if requested.
+      Examples: every 30 minutes "cron:*/30 * * * *", every 3 hours "cron:0 */3 * * *", Mon/Wed/Fri at 09:00 "cron:0 9 * * 1,3,5", the first day of each month at 09:00 "cron:0 9 1 * *".
+      Restricted day-of-month and weekday match either. Steps restart at field boundaries. Never approximate unsupported conditions such as every 90 minutes or excluding public holidays. Clarify with the user instead. Describe the schedule in natural language; never ask for or show cron syntax.
+      Optional schedule.owner is a bot name only if explicitly supplied by the user. Do not add project, task or resultTitle for a reservation. Do not include private notes or secrets. The schedule is only a draft until the user saves it. For existing schedules, direct them to スケジュール to review and edit.
       Local time: \(ScheduleSuggestion.localTime(in: .current).string(from: Date())) (\(TimeZone.current.identifier)).
       """ : "This is a scheduled run. Do not propose any schedules."
     return """

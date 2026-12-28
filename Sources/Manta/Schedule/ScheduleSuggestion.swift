@@ -34,11 +34,19 @@ struct ScheduleSuggestion: Codable, Hashable {
     owner = proposal.owner?.trimmingCharacters(in: .whitespacesAndNewlines)
     let format = Self.localTime(in: zone)
     guard !name.isEmpty, name.count <= 140, !prompt.isEmpty, prompt.count <= 32_000,
-      let rule = Recurrence(rawValue: proposal.recurrence),
-      let date = format.date(from: proposal.start), format.string(from: date) == proposal.start, date > now
+      let rule = Recurrence(rawValue: proposal.recurrence)
     else { return nil }
     recurrence = rule
-    startsAt = date
+    if case .cron(let schedule) = rule, proposal.start == "next" {
+      var calendar = Calendar(identifier: .gregorian)
+      calendar.timeZone = zone
+      guard let date = schedule.next(after: now, calendar: calendar) else { return nil }
+      startsAt = date
+    } else {
+      guard let date = format.date(from: proposal.start), format.string(from: date) == proposal.start, date > now
+      else { return nil }
+      startsAt = date
+    }
     timeZone = zone.identifier
   }
 

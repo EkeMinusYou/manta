@@ -83,7 +83,13 @@ struct ScheduleRow: View {
           HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(verbatim: entry.name).font(display.ui(16, .bold)).lineLimit(2)
             Spacer(minLength: 0)
-            if !compact { StatusPill(value: paused ? entry.stateLabel : entry.intervalLabel) }
+            if !compact && (paused || Recurrence.presets.contains(entry.recurrence)) {
+              StatusPill(value: paused ? entry.stateLabel : entry.intervalLabel)
+            }
+          }
+          if !compact, case .cron = entry.recurrence {
+            Text(entry.intervalLabel).font(display.ui(14, .medium)).foregroundStyle(Color.mantaMuted)
+              .fixedSize(horizontal: false, vertical: true)
           }
           Group {
             if let reason = entry.pauseReason {

@@ -47,6 +47,9 @@ struct AutomationEditor: View {
     if existing?.enabled == false && existing?.nextRunAt != nil {
       return "一時停止中です。予約を保存してから一覧で再開できます。"
     }
+    if case .cron = value.recurrence {
+      return "開始日時以降、条件に合う時刻に実行します。"
+    }
     if existing == nil {
       return "Manta を閉じても Runtime が動いていれば実行します。休止中に過ぎた予定は再開時に1回実行します。"
     }
@@ -84,9 +87,15 @@ struct AutomationEditor: View {
             Button("担当する Bot を作成…") { creatingBot = true }.mantaButtonStyle(.manta(.link))
           }
           SettingsLine(title: "繰り返し") {
-            ChoiceMenu(
-              label: "繰り返し", selection: $value.recurrence,
-              options: Recurrence.allCases.map { .init($0, $0.title) })
+            if case .cron = value.recurrence {
+              Text(value.recurrence.title).font(display.ui(14, .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+              ChoiceMenu(
+                label: "繰り返し", selection: $value.recurrence,
+                options: Recurrence.presets.map { .init($0, $0.title) })
+            }
           }
           SettingsLine(title: "開始日時") {
             ScheduleDateMenu(date: $value.startsAt, calendar: value.calendar, zone: value.timeZone)

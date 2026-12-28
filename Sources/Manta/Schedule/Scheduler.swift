@@ -1,8 +1,32 @@
 import Foundation
 import Combine
 
-enum Recurrence: String, Codable, CaseIterable, Identifiable {
-    case once, daily, weekdays, weekly
+enum Recurrence: RawRepresentable, Codable, Hashable, Identifiable {
+    case once, daily, weekdays, weekly, cron(CronSchedule)
+
+    static let presets: [Self] = [.once, .daily, .weekdays, .weekly]
+
+    init?(rawValue: String) {
+        switch rawValue {
+        case "once": self = .once
+        case "daily": self = .daily
+        case "weekdays": self = .weekdays
+        case "weekly": self = .weekly
+        default:
+            guard rawValue.hasPrefix("cron:"), let rule = CronSchedule(String(rawValue.dropFirst(5))) else { return nil }
+            self = .cron(rule)
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .once: "once"
+        case .daily: "daily"
+        case .weekdays: "weekdays"
+        case .weekly: "weekly"
+        case .cron(let rule): "cron:" + rule.expression
+        }
+    }
 
     var id: Self { self }
 
@@ -12,6 +36,7 @@ enum Recurrence: String, Codable, CaseIterable, Identifiable {
         case .daily: "毎日"
         case .weekdays: "平日"
         case .weekly: "毎週"
+        case .cron(let rule): rule.title
         }
     }
 
@@ -20,6 +45,7 @@ enum Recurrence: String, Codable, CaseIterable, Identifiable {
         let time = calendar.dateComponents([.hour, .minute, .second], from: anchor)
         let weekdays: [Int]
         switch self {
+        case .cron(let rule): return rule.next(after: date, calendar: calendar)
         case .once, .daily: weekdays = []
         case .weekdays: weekdays = [2, 3, 4, 5, 6]
         case .weekly: weekdays = [calendar.component(.weekday, from: anchor)]
@@ -73,6 +99,7 @@ struct Automation: Identifiable, Codable {
     }
 
     var firstRun: Date? {
+        if case .cron = recurrence { return next(after: startsAt.addingTimeInterval(-1)) }
         let weekday = calendar.component(.weekday, from: startsAt)
         if recurrence == .weekdays && (weekday == 1 || weekday == 7) {
             return next(after: startsAt)
@@ -172,6 +199,10 @@ final class Scheduler: ObservableObject {
         automation.startsAt = Calendar.current.dateInterval(of: .minute, for: value.startsAt)?.start ?? value.startsAt
         guard !automation.name.isEmpty && !automation.prompt.isEmpty else { return false }
 
+        if case .cron = automation.recurrence, automation.firstRun == nil {
+            error = "実行できる日時がありません。チャットで繰り返し条件を変更してください。"
+            return false
+        }
         if let source = automation.source,
            state.automations.contains(where: { $0.id != automation.id && $0.source == source }) {
             error = "この発言から作った予約があります。スケジュールから確認してください。"

@@ -649,7 +649,7 @@ extension Store {
         if reservation != nil {
           if suggestion == nil {
             result += (result.isEmpty ? "" : "\n\n")
-              + "予約の日時か内容を確認できませんでした。元の発言のカレンダーから設定できます。"
+              + "予約案を作成できませんでした。日時と繰り返し条件をチャットでもう一度伝えてください。"
           } else if result.isEmpty {
             result = "予約案を作りました。担当と日時を確認して保存してください。"
           }

@@ -17,6 +17,7 @@ extension Automation {
       let year = part(.year) == calendar.component(.year, from: now) ? "" : "\(part(.year))/"
       return year + "\(part(.month))/\(part(.day))"
     }()
+    if case .cron = recurrence { return recurrence.title + "  ·  " + day + " " + time + zone }
     if recurrence == .once { return "\(day) \(time)  ·  \(recurrence.title)" + zone }
     let weekday = ["日", "月", "火", "水", "木", "金", "土"][part(.weekday) - 1]
     let interval = recurrence == .weekly ? "毎週\(weekday)曜" : recurrence.title

@@ -266,6 +266,18 @@ extension Preview {
       store.saveSchedule(reassigned)
       try screen("confirmed", .conversation, botID: mina.id)
     }
+    if let suggestion = ScheduleSuggestion(.init(
+      name: "リリース状況を確認", prompt: "前回以降のリリースを確認し、変更点をまとめて。",
+      start: "next", recurrence: "cron:0 9 * * 1,3,5")) {
+      let request = try store.record(mina.id, "user", "月・水・金の朝9時にリリース状況を確認して。")
+      try store.record(mina.id, "assistant", "予約案を用意しました。初回の日時を確認してください。",
+                       requestID: request, suggestion: suggestion, choice: mina.main)
+      try screen("cron", .conversation, botID: mina.id)
+      let entry = suggestion.draft(from: mina.id, messageID: request, in: store.bots, mainBotID: store.mainBotID)
+      try render(AutomationEditor(value: entry, scheduler: store.scheduler), store, "desk-cron-editor", 560, 552)
+      store.saveSchedule(entry)
+      try screen("cron-list", .schedules)
+    }
     var large = DisplayPreferences()
     large.uiScale = 120
     large.sidebarWidth = 200

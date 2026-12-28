@@ -23,12 +23,15 @@ struct ScheduleSuggestionLink: View {
             .foregroundStyle(display.accent.ink)
           VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: entry.name).font(display.ui(16, .semibold)).lineLimit(2)
+            if case .cron = entry.recurrence {
+              Text(entry.intervalLabel).font(display.ui(14, .medium)).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 8) {
-              Text(saved == nil ? "予約案" : entry.stateLabel)
+              Text(saved == nil ? "予約案 · 初回" : entry.stateLabel)
               if let time = saved == nil ? entry.firstRun : entry.nextRunAt {
                 Text(time, format: .dateTime.month().day().weekday().hour().minute())
                   .environment(\.timeZone, entry.calendar.timeZone)
-                Text(entry.intervalLabel)
+                if Recurrence.presets.contains(entry.recurrence) { Text(entry.intervalLabel) }
               }
             }.font(display.ui(12, .medium)).foregroundStyle(Color.mantaMuted)
           }
