@@ -32,6 +32,16 @@ extension Store {
   var mainBotID: String { library.mainBotID ?? Library.initialBotID }
   var mainBot: Bot? { library.conversation(mainBotID) }
 
+  // Keep the registration index for avatar colors, even when the main Bot changes.
+  var sidebarBots: [(offset: Int, element: Bot)] {
+    var rows = Array(bots.enumerated())
+    if let index = rows.firstIndex(where: { $0.element.id == mainBotID }), index > 0 {
+      let main = rows.remove(at: index)
+      rows.insert(main, at: 0)
+    }
+    return rows
+  }
+
   var needsMainAccount: Bool {
     guard let bot = mainBot else { return false }
     return !bot.allowed.contains(bot.main.accountID) || !accounts.contains { $0.id == bot.main.accountID }

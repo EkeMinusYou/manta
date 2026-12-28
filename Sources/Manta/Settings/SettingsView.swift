@@ -51,7 +51,7 @@ struct SettingsView: View {
   }
 
   private var original: Bot? {
-    store.bots.first { $0.id == store.settingsBotID } ?? store.bots.first
+    store.bots.first { $0.id == store.settingsBotID } ?? store.mainBot
   }
   private var changed: Bool { draft.map { $0 != original } ?? false }
   private var valid: Bool {
@@ -79,7 +79,7 @@ struct SettingsView: View {
       let margin = geometry.size.width < 1000 ? 28.0 : 40.0
       let width = min(800, geometry.size.width - sidebar - 2 * margin - 1)
       HStack(spacing: 0) {
-        navigation.frame(width: sidebar)
+        navigation(compact: geometry.size.height < 700).frame(width: sidebar)
         Hairline(vertical: true)
         VStack(spacing: 0) {
           heading
@@ -124,7 +124,7 @@ struct SettingsView: View {
     }
   }
 
-  private var navigation: some View {
+  private func navigation(compact: Bool) -> some View {
     VStack(spacing: 0) {
       Button {
         navigate(.conversation)
@@ -136,7 +136,7 @@ struct SettingsView: View {
       .mantaButtonStyle(SettingsNavButton())
       .keyboardShortcut(.cancelAction)
       .help("Manta に戻る（Esc）")
-      .padding(.top, 38).padding(.bottom, 16)
+      .padding(.top, 38).padding(.bottom, compact ? 6 : 16)
       Hairline().padding(.horizontal, 8)
       ScrollView {
         VStack(spacing: 0) {
@@ -144,8 +144,8 @@ struct SettingsView: View {
             .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
             .accessibilityAddTraits(.isHeader)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 12).padding(.top, 21).padding(.bottom, 10)
-          VStack(spacing: 4) {
+            .padding(.leading, 12).padding(.top, compact ? 10 : 21).padding(.bottom, compact ? 6 : 10)
+          VStack(spacing: compact ? 1 : 4) {
             ForEach(SettingsPage.allCases.filter {
               $0 != .bot && ($0 != .profiles || store.profiles != nil)
             }) { entry in
@@ -157,11 +157,11 @@ struct SettingsView: View {
                   Text(entry.rawValue).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
               }
-              .mantaButtonStyle(SettingsNavButton(selected: page == entry))
+              .mantaButtonStyle(SettingsNavButton(selected: page == entry, height: compact ? 33 : 40))
               .accessibilityAddTraits(page == entry ? .isSelected : [])
             }
           }
-          Hairline().padding(.horizontal, 8).padding(.top, 18).padding(.bottom, 14)
+          Hairline().padding(.horizontal, 8).padding(.top, compact ? 9 : 18).padding(.bottom, compact ? 6 : 14)
           HStack {
             Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
               .accessibilityAddTraits(.isHeader)
@@ -175,8 +175,8 @@ struct SettingsView: View {
             .help("新しい Bot（⌘N）").keyboardShortcut("n")
           }.padding(.leading, 12).padding(.trailing, 5)
         }
-        LazyVStack(spacing: 4) {
-          ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
+        LazyVStack(spacing: compact ? 1 : 4) {
+          ForEach(store.sidebarBots, id: \.element.id) { index, bot in
             botRow(bot, index: index)
           }
         }.padding(.vertical, 3)
@@ -188,13 +188,20 @@ struct SettingsView: View {
 
   private func botRow(_ bot: Bot, index: Int) -> some View {
     let selected = page == .bot && bot.id == original?.id
+    let main = bot.id == store.mainBotID
     let unsaved = changed && bot.id == draft?.id
     return Button {
       navigate(.bot(bot.id))
     } label: {
       HStack(spacing: 12) {
         BotAvatar(size: 28, colorIndex: index)
-        Text(bot.name).lineLimit(1).truncationMode(.middle)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(bot.name).lineLimit(1).truncationMode(.middle)
+          if main {
+            Text("メインチャット").font(display.ui(12, .medium))
+              .foregroundStyle(display.accent.ink).lineLimit(1).minimumScaleFactor(0.85)
+          }
+        }
         Spacer(minLength: 0)
         if unsaved { Circle().fill(display.accent.ink).frame(width: 6, height: 6) }
       }
@@ -202,7 +209,7 @@ struct SettingsView: View {
     .mantaButtonStyle(SettingsNavButton(selected: selected, height: 48))
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityValue(unsaved ? "未保存" : "")
-    .help(bot.name)
+    .help(main ? bot.name + " · メインチャット" : bot.name)
   }
 
   private var heading: some View {

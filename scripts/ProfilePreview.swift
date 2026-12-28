@@ -12,7 +12,8 @@ extension Preview {
       throw MantaError("Preview work profile could not be opened")
     }
     work.library.accounts = [account]
-    work.library.bots.append(bot)
+    work.library.bots.insert(bot, at: 0)
+    work.library.bots.insert(Bot(id: "qa", name: "品質管理"), at: 1)
     work.settingsPage = .profiles
     let notes = [
       SharedNote.soul: "報告には根拠となる資料を添える。\n",

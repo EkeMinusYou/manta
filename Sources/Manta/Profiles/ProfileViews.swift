@@ -246,7 +246,7 @@ struct ProfileSettingsPane: View {
           Spacer(minLength: 0)
           ChoiceMenu(
             label: "メイン担当", selection: Binding(get: { store.mainBotID }, set: { _ = store.setMainBot($0) }),
-            options: store.bots.map { .init($0.id, $0.name, symbol: "cpu") },
+            options: store.sidebarBots.map { .init($0.element.id, $0.element.name, symbol: "cpu") },
             value: store.mainBot?.name ?? "選んでください", symbol: "cpu"
           )
           .frame(idealWidth: 242, maxWidth: 242)

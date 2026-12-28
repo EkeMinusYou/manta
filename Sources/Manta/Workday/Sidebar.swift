@@ -82,11 +82,8 @@ struct DeskSidebar: View {
                 .mantaButtonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 7)
             }
-            if let main = store.mainBot, let index = store.bots.firstIndex(of: main) {
-              botRow(main, colorIndex: index).id(main.id)
-            }
-            ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
-              if bot.id != store.mainBotID { botRow(bot, colorIndex: index).id(bot.id) }
+            ForEach(store.sidebarBots, id: \.element.id) { index, bot in
+              botRow(bot, colorIndex: index).id(bot.id)
             }
           }
           .padding(.bottom, compact ? 4 : 10)

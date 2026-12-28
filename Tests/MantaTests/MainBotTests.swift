@@ -7,6 +7,22 @@ import Testing
 struct MainBotTests {
   private let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
+  @Test func sidebarKeepsMainFirstWithoutChangingColorsOrRegistrationOrder() throws {
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home)
+    let original = store.mainBotID
+    let first = try #require(store.addBot("ミナ", open: false))
+    let second = try #require(store.addBot("ソラ", open: false))
+    let saved = store.bots
+    #expect(store.setMainBot(second.id))
+    #expect(store.sidebarBots.map(\.element.id) == [second.id, original, first.id])
+    #expect(store.sidebarBots.map(\.offset) == [2, 0, 1])
+    #expect(store.setMainBot(first.id))
+    #expect(store.sidebarBots.map(\.element.id) == [first.id, original, second.id])
+    #expect(store.sidebarBots.map(\.offset) == [1, 0, 2])
+    #expect(try Library.load(home).bots == saved)
+  }
+
   @Test func sidebarOpensEachBotsChatWithItsOwnDraft() throws {
     defer { try? FileManager.default.removeItem(at: home) }
     let store = Store(home: home, opensMainChat: true)
