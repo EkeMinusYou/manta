@@ -5,6 +5,25 @@ import Testing
 
 @MainActor
 struct AccountRemovalTests {
+  @Test func removalOffersEachBotBeforeAllowingConfirmation() throws {
+    let account = Account(provider: .codex, name: "personal")
+    let users = [Bot(id: "first", name: "ミナ"), Bot(id: "second", name: "ソラ")]
+    var selected: String?
+    var removed = false
+    let blocked = AccountSettings.removal(account, users: users, edit: { selected = $0 }, remove: { removed = true })
+    #expect(blocked.confirm == nil)
+    #expect(blocked.destinations.map(\.label) == users.map(\.name))
+    blocked.destinations.last?.perform()
+    #expect(selected == "second")
+    let ready = AccountSettings.removal(account, users: [], edit: { _ in }, remove: { removed = true })
+    #expect(!removed)
+    #expect(ready.destinations.isEmpty)
+    let action = try #require(ready.confirm)
+    #expect(action.destructive)
+    action.perform()
+    #expect(removed)
+  }
+
   @Test func removalPreservesSettingsAndHistoryAcrossReload() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

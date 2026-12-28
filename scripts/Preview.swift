@@ -72,6 +72,20 @@ enum Preview {
       subject: "2", label: "personal@example.com")
     try render(SettingsView(), store, "accounts", 1120, 740)
     try render(SettingsView(), store, "accounts-compact", 860, 600, dark: true)
+    let registered = store.library.accounts[1]
+    let allowed = store.botsUsing(registered)
+    let blocked = AccountSettings.removal(registered, users: allowed, edit: { _ in }, remove: {})
+    let free = AccountSettings.removal(registered, users: [], edit: { _ in }, remove: {})
+    let codex = CLILink(provider: .codex, directory: URL(fileURLWithPath: "/example/.codex"),
+                        subject: "1", label: "work@example.com").account()
+    let change = AccountTransfer(source: personal, target: codex, users: store.botsUsing(personal))
+    let transfer = AccountSettings.confirmTransfer(change) {}
+    try render(MantaDialogView(dialog: blocked, finish: { _ in }), store, "account-blocked", 480, 358, dark: true)
+    try render(MantaDialogView(dialog: free, finish: { _ in }), store, "account-remove", 480, 268)
+    try render(MantaDialogView(dialog: transfer, finish: { _ in }), store, "account-transfer", 480, 345, dark: true)
+    store.library.accounts.append(codex)
+    try render(SettingsView(), store, "accounts-transfer", 860, 940, dark: true)
+    store.library.accounts.removeLast()
     store.library.accounts[1] = existingAccount
     store.settingsPage = .projects
     try render(SettingsView(), store, "projects", 1120, 740)

@@ -63,12 +63,14 @@ struct BotSettings: View {
           Label("アカウントを追加", systemImage: "plus")
         }.mantaButtonStyle(.manta(.link))
       }.padding(.bottom, 20)
-      if store.accounts.isEmpty {
+      let previous = store.library.conversation(configuration.id)?.allowed ?? []
+      let available = store.accounts.filter { $0.link != nil || previous.contains($0.id) }
+      if available.isEmpty {
         Text("アカウントを登録して、この Bot に利用を許可してください。")
           .foregroundStyle(Color.mantaMuted)
       } else {
         VStack(spacing: 8) {
-          ForEach(store.accounts) { account in
+          ForEach(available) { account in
             accountRow(account)
           }
         }

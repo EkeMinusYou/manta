@@ -120,7 +120,7 @@ final class Scheduler: ObservableObject {
     @Published private(set) var error: String?
     private let directory: URL
     private let file: URL
-    private let readable: Bool
+    let readable: Bool
 
     var automations: [Automation] { state.automations }
     var runs: [AutomationRun] { state.runs }

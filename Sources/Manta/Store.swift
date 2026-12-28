@@ -160,7 +160,9 @@ final class Store: ObservableObject {
       var loaded = try Library.load(home)
       let prepared = try loaded.prepareMainBot()
       let recovered = loaded.recoverWorktreeCleanup(home: home)
-      if prepared || recovered { try loaded.save(home) }
+      let retired = scheduler.readable && loaded.retireUnusedAccounts(
+        reserved: Set(scheduler.automations.compactMap { $0.confirmedChoice?.accountID }))
+      if prepared || recovered || retired { try loaded.save(home) }
       library = loaded
       if opensMainChat { navigate(.chat, push: false) } else { selectFirst() }
       recoverReports()

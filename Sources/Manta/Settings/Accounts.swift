@@ -11,8 +11,8 @@ struct NewBotView: View {
   @FocusState private var focused: Bool
 
   private var clean: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-  private var addingAccount: Bool { adding || store.accounts.isEmpty }
-  private var account: Account? { store.accounts.first { $0.id == accountID } }
+  private var addingAccount: Bool { adding || store.linkedAccounts.isEmpty }
+  private var account: Account? { store.linkedAccounts.first { $0.id == accountID } }
 
   private func create(account: String = "") {
     if let bot = store.addBot(clean, accountID: account, open: onCreate == nil) {
@@ -38,7 +38,7 @@ struct NewBotView: View {
         HStack {
           Text("会話に使うアカウント").font(display.ui(14, .bold))
           Spacer()
-          if !store.accounts.isEmpty {
+          if !store.linkedAccounts.isEmpty {
             Button(adding ? "登録済みから選ぶ" : "＋ Mac から追加") { adding.toggle() }
               .mantaButtonStyle(.manta(.link))
           }
@@ -51,7 +51,7 @@ struct NewBotView: View {
         } else {
           ChoiceMenu(
             label: "会話に使うアカウント", selection: $accountID,
-            options: [.init("", "選んでください")] + store.accounts.map(DropdownOption.account))
+            options: [.init("", "選んでください")] + store.linkedAccounts.map(DropdownOption.account))
           Text("ワーカーも同じアカウントで開始します。あとから変更できます。")
             .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -78,98 +78,131 @@ struct NewBotView: View {
 struct AccountSettings: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
-  @State private var added: Account?
   @State private var removing: Account?
+  @State private var transfer: AccountTransfer?
   let editBot: (Bot.ID, BotSettingsTab) -> Void
 
   var body: some View {
-    if let bot = store.mainBot {
-      HStack(spacing: 15) {
-        SettingsIcon(systemName: "bubble.left.and.bubble.right")
-        VStack(alignment: .leading, spacing: 6) {
-          Text("メイン担当 · " + bot.name).font(display.ui(16, .semibold))
-            .lineLimit(1).truncationMode(.middle).help(bot.name)
-          let account = store.accounts.first { $0.id == bot.main.accountID && bot.allowed.contains($0.id) }
-          let prompt = store.accounts.isEmpty ? "まず下でアカウントを追加してください。" : "会話に使うアカウントを選んでください。"
-          Text(account?.label ?? prompt)
-            .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(2)
+    let linked = store.linkedAccounts
+    let unlinked = store.accounts.filter { $0.link == nil && !store.botsUsing($0).isEmpty }
+    VStack(alignment: .leading, spacing: 0) {
+      if !linked.isEmpty {
+        HStack {
+          heading("このプロフィールのアカウント")
+          Spacer()
+          if let bot = store.mainBot {
+            Button("Bot の利用許可…") { editBot(bot.id, .basics) }
+              .mantaButtonStyle(.manta(.link))
+          }
         }
-        Spacer(minLength: 0)
-        Button("Bot の会話設定…") { editBot(bot.id, store.conversationSettingsTab(for: bot.id)) }
-          .mantaButtonStyle(.manta(.secondary)).fixedSize().disabled(store.accounts.isEmpty)
+        ForEach(linked) { account in
+          if account.id != linked.first?.id { Hairline() }
+          accountRow(account)
+        }
+        Hairline().padding(.bottom, 24)
       }
-      Hairline().padding(.vertical, 22)
+      RegisterAccount { _ in }
+      if !unlinked.isEmpty {
+        Hairline().padding(.vertical, 24)
+        heading("Bot のログインを切り替える")
+        Text("次の Bot は Mac のログインとは別の設定で動いています。上でアカウントを追加し、切り替え先を選んでください。")
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineSpacing(3)
+          .fixedSize(horizontal: false, vertical: true).padding(.vertical, 12)
+        ForEach(unlinked) { source in
+          AccountTransferRow(source: source, targets: linked.filter { $0.provider == source.provider },
+            users: store.botsUsing(source), select: { transfer = $0 }, remove: { removing = source })
+        }
+      }
     }
-    RegisterAccount { account in added = account }
-    if !store.accounts.isEmpty {
-      Hairline().padding(.top, 27).padding(.bottom, 18)
-      HStack {
-        Text("このプロフィールに登録済み").font(display.ui(17, .bold))
-          .accessibilityAddTraits(.isHeader)
-        Spacer()
-        if !store.bots.isEmpty {
-          Button("Bot に利用を許可する…") {
-            store.settingsBotTab = .basics
-            store.settingsPage = .bot
-          }.mantaButtonStyle(.manta(.link))
-        }
-      }.padding(.bottom, 6)
-      .alert("アカウントの登録解除", isPresented: Binding(
-        get: { removing != nil }, set: { if !$0 { removing = nil } }
-      ), presenting: removing) { account in
-        if let bot = store.botsUsing(account).first {
-          Button("「" + bot.name + "」の設定を開く") { editBot(bot.id, .basics) }
-        } else {
-          Button("登録解除", role: .destructive) { store.removeAccount(account) }
-        }
-        Button("キャンセル", role: .cancel) {}
-      } message: { account in
-        let users = store.botsUsing(account)
-        if users.isEmpty {
-          Text("「" + account.label + "」をこのプロフィールから外しますか？CLI の認証情報、設定、会話履歴は残ります。"
-            + (account.link == nil ? "既存の設定はこの画面から元に戻せません。" : "ログイン中の CLI から再登録できます。"))
-        } else {
-          Text("「" + account.label + "」は " + users.map(\.name).joined(separator: "、")
-            + " に利用を許可しています。各 Bot の「基本」で利用許可を外して保存してください。")
-        }
-      }
-      let accounts = store.accounts.sorted { $0 == added && $1 != added }
-      ForEach(accounts) { account in
-        if account.id != accounts.first?.id { Hairline() }
-        accountRow(account)
-      }
-      Text("登録を解除しても CLI の認証情報と会話履歴は残ります。")
-        .font(display.ui(13)).foregroundStyle(Color.mantaMuted).padding(.top, 11)
+    .mantaDialog(item: $removing) { account in
+      Self.removal(account, users: store.botsUsing(account),
+        edit: { editBot($0, .basics) }, remove: { store.removeAccount(account) })
     }
+    .mantaDialog(item: $transfer) { change in
+      Self.confirmTransfer(change) { store.transferAccount(change) }
+    }
+  }
+
+  static func removal(_ account: Account, users: [Bot], edit: @escaping (Bot.ID) -> Void,
+                      remove: @escaping () -> Void) -> MantaDialog {
+    if !users.isEmpty {
+      return MantaDialog(title: "アカウントの登録解除", icon: "key", subject: account.label,
+        message: "次の Bot の「基本」で利用許可を外して保存してください。",
+        destinations: users.map { bot in .init(bot.name) { edit(bot.id) } }, cancel: "閉じる")
+    }
+    return MantaDialog(title: "登録を解除しますか？", icon: "key", subject: account.label,
+      message: "このプロフィールから外します。CLI のログイン、設定、会話履歴は残ります。",
+      confirm: .init("登録解除", destructive: true, perform: remove))
+  }
+
+  static func confirmTransfer(_ change: AccountTransfer, perform: @escaping () -> Void) -> MantaDialog {
+    let names = change.users.map(\.name).joined(separator: "、")
+    let sharing = change.target.link?.sharesOpenCode == true ? "OpenCode と設定・履歴を共有します。" : ""
+    return MantaDialog(title: "ログインを切り替えますか？", icon: "arrow.left.arrow.right",
+      subject: change.target.label,
+      message: names + " の「" + change.source.name + "」への利用許可と割り当てを移し、元の登録を外します。"
+        + sharing + "\n\n会話履歴は残ります。CLI セッションは新しくなり、利用先が変わる予約は一時停止します。",
+      confirm: .init("切り替える", perform: perform))
+  }
+
+  private func heading(_ title: String) -> some View {
+    Text(title).font(display.ui(17, .bold)).accessibilityAddTraits(.isHeader)
   }
 
   private func accountRow(_ account: Account) -> some View {
     let users = store.botsUsing(account).map(\.name)
-    let subtitle =
-      users.isEmpty
-      ? (account == added ? "追加済み · Bot の利用許可は未設定" : "利用を許可した Bot はありません")
-      : users.joined(separator: "、") + "に許可"
+    let subtitle = users.isEmpty ? "利用を許可した Bot はありません" : users.joined(separator: "、") + " に許可"
     return HStack(spacing: 13) {
       SettingsIcon(systemName: "key")
       VStack(alignment: .leading, spacing: 5) {
         Text(account.label).font(display.ui(14, .semibold))
           .lineLimit(1).truncationMode(.middle).help(account.label)
-        Text(subtitle).font(display.ui(12)).foregroundStyle(Color.mantaMuted)
-          .lineLimit(1).help(subtitle)
-      }
+        Text(subtitle).font(display.ui(12)).foregroundStyle(Color.mantaMuted).lineLimit(1).help(subtitle)
+        if store.executable(account.provider) == nil {
+          Label("CLI がありません", systemImage: "exclamationmark.circle").foregroundStyle(Color.mantaWarning)
+        } else if account.link?.sharesOpenCode == true {
+          Text("OpenCode と設定・履歴を共有").font(display.ui(12)).foregroundStyle(display.accent.ink)
+        }
+      }.padding(.vertical, 12)
       Spacer(minLength: 0)
-      if store.executable(account.provider) == nil {
-        Label("CLI がありません", systemImage: "exclamationmark.circle").foregroundStyle(Color.mantaWarning)
-      } else if let link = account.link {
-        Label(link.sharesOpenCode ? "設定・履歴を共有" : "CLI 連携", systemImage: "link").foregroundStyle(display.accent.ink)
-          .help(link.directory.path)
-      } else {
-        Text("既存の設定").foregroundStyle(Color.mantaMuted)
-      }
       Button("登録解除…") { removing = account }
-        .mantaButtonStyle(.manta(.secondary)).fixedSize()
+        .mantaButtonStyle(.manta(.outline)).fixedSize()
         .accessibilityLabel(account.label + " の登録を解除")
     }.frame(minHeight: 75)
+  }
+}
+
+private struct AccountTransferRow: View {
+  @Environment(\.display) private var display
+  let source: Account
+  let targets: [Account]
+  let users: [Bot]
+  let select: (AccountTransfer) -> Void
+  let remove: () -> Void
+  @State private var selection = ""
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 9) {
+      HStack {
+        Text(source.provider.title).font(display.ui(15, .semibold)).help(source.name)
+        Spacer()
+        Button("登録解除…", action: remove).mantaButtonStyle(.manta(.link))
+      }
+      Text(users.map(\.name).joined(separator: "、")).font(display.ui(13))
+      if targets.isEmpty {
+        Text(source.provider.title + " のアカウントを追加してください。")
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+      } else {
+        HStack {
+          ChoiceMenu(label: "切り替え先", selection: $selection,
+            options: [.init("", "ログインを選択")] + targets.map(DropdownOption.account))
+          let target = targets.first { $0.id == selection }
+          Button("切り替え…") {
+            if let target { select(AccountTransfer(source: source, target: target, users: users)) }
+          }.mantaButtonStyle(.manta(.secondary)).disabled(target == nil)
+        }
+      }
+    }.padding(.vertical, 12)
   }
 }
 
@@ -187,9 +220,9 @@ struct RegisterAccount: View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 10) {
         if compact {
-          Text("利用可能なアカウント").font(display.ui(13, .semibold))
+          Text("この Mac から追加").font(display.ui(13, .semibold))
         } else {
-          Text("利用可能なアカウント").font(display.ui(17, .bold))
+          Text("この Mac から追加").font(display.ui(17, .bold))
             .accessibilityAddTraits(.isHeader)
         }
         Spacer(minLength: 0)
@@ -202,7 +235,7 @@ struct RegisterAccount: View {
         .mantaButtonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
       }.frame(minHeight: 34)
       if !compact {
-        Text("普段使っている CLI のログインを利用します。")
+        Text("ログイン中の CLI から、このプロフィールで使うアカウントを選べます。")
           .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
       }
       if let result {

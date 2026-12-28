@@ -20,6 +20,71 @@ struct CLIAccountsTests {
     try JSONSerialization.data(withJSONObject: auth).write(to: folder.appendingPathComponent("auth.json"))
   }
 
+  @MainActor @Test func transferChecksIdentityAndMovesOnlyConfirmedBotsTogether() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let source = root.appendingPathComponent(".codex")
+    let home = root.appendingPathComponent("profile")
+    let binary = URL(fileURLWithPath: "/usr/bin/false")
+    try writeLogin(source, user: "work")
+    let linked = try CLILink.discover(.codex, directory: source, executable: binary).account()
+    let old = Account(provider: .codex, name: "codex")
+    let store = Store(home: home, executable: { _ in binary })
+    store.addAccount(old)
+    store.addAccount(linked)
+    var main = try #require(store.mainBot)
+    main.allowed = [old.id, linked.id]
+    main.main = Choice(accountID: old.id, model: "demo", mode: "read-only")
+    main.worker = Choice(accountID: old.id, model: "other")
+    try #require(store.saveBot(main))
+    try #require(store.saveSchedule(Automation(botID: main.id, name: "Report", prompt: "Test")))
+    let stale = AccountTransfer(source: old, target: linked, users: [main])
+    let other = try #require(store.addBot("二人目", accountID: old.id))
+    #expect(!store.transferAccount(stale))
+    let change = AccountTransfer(source: old, target: linked, users: store.botsUsing(old))
+    store.library.sessions = [main.id: "old", other.id: "second"]
+    store.library.jobs = [Job(botID: other.id, project: .taskFolder, choice: other.main, prompt: "job")]
+    #expect(!store.transferAccount(change))
+    store.library.jobs[0].status = "完了"
+    try writeLogin(source, user: "different")
+    #expect(!store.transferAccount(change))
+    #expect(store.botsUsing(old) == change.users)
+    #expect(store.library.sessions.count == 2)
+    try writeLogin(source, user: "work")
+    let data = try JSONEncoder().encode(RuntimeCommand.transferAccount(change))
+    let command = try JSONDecoder().decode(RuntimeCommand.self, from: data)
+    let transferred = try store.perform(command)
+    #expect(transferred)
+    let saved = try Library.load(home)
+    #expect(saved.accounts == [linked])
+    #expect(saved.bots.allSatisfy { $0.allowed == [linked.id] && $0.main.accountID == linked.id })
+    #expect(saved.conversation(main.id)?.main == Choice(accountID: linked.id, model: "demo", mode: "read-only"))
+    #expect(saved.conversation(main.id)?.worker == Choice(accountID: linked.id, model: "other"))
+    #expect(saved.sessions.isEmpty)
+    #expect(store.scheduler.automations.first?.enabled == false)
+    #expect(store.scheduler.automations.first?.pauseReason == Automation.permissionChange)
+    #expect(saved.jobs.first?.choice.accountID == old.id)
+    #expect(fm.fileExists(atPath: AgentRun.accountDirectory(old, home: home).path))
+  }
+
+  @MainActor @Test func unusedRegistrationsRetireWithoutRemovingFilesOrLinkedAccounts() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let old = Account(provider: .go, name: "OpenCode")
+    let linked = CLILink(provider: .go, directory: home, subject: "console:1", label: "Work").account()
+    let store = Store(home: home)
+    store.addAccount(old)
+    store.addAccount(linked)
+    var protected = store.library
+    let retired = protected.retireUnusedAccounts(reserved: [old.id])
+    #expect(!retired)
+    let fresh = Store(home: home)
+    #expect(fresh.accounts == [linked])
+    #expect(try Library.load(home).accounts == [linked])
+    #expect(FileManager.default.fileExists(atPath: AgentRun.accountDirectory(old, home: home).path))
+  }
+
   @MainActor @Test func registersOnlySelectedIdentityAndNeverCopiesCredentials() throws {
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

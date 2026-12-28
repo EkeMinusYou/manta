@@ -25,6 +25,7 @@ enum RuntimeCommand: Codable {
   case saveBot(Bot, [Project])
   case addAccount(Account)
   case removeAccount(Account)
+  case transferAccount(AccountTransfer)
   case addProject(URL)
   case removeProject(Project)
   case saveNote(String, Bool, String)
@@ -102,6 +103,7 @@ extension Store {
     case .saveBot(let updated, let projects): return saveBot(updated, adding: projects)
     case .addAccount(let account): addAccount(account)
     case .removeAccount(let account): return removeAccount(account)
+    case .transferAccount(let change): return transferAccount(change)
     case .addProject(let url): return addProject(url)
     case .removeProject(let project): return removeProject(project)
     case .saveNote(let value, let isSoul, let baseline):

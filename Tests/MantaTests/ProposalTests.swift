@@ -160,7 +160,8 @@ extension ProposalTests {
     try fm.moveItem(at: blocked, to: backup)
     try fm.createDirectory(at: blocked, withIntermediateDirectories: false)
     try Data("occupied".utf8).write(to: blocked.appendingPathComponent("existing"))
-    let account = Account(provider: .codex, name: "work")
+    let account = CLILink(provider: .codex, directory: root.appendingPathComponent(".codex"),
+                          subject: "work", label: "work@example.test").account()
     store.addAccount(account)
     #expect(store.error != nil)
     #expect(store.accounts.isEmpty)
