@@ -7,6 +7,19 @@ import Testing
 struct UsageStoreTests {
   let now = Date(timeIntervalSince1970: 1_900_000_000)
 
+  @Test func conversationUpdatesDoNotPostponeStartupOrPeriodicRefresh() throws {
+    let usage = UsageStore()
+    let reading = UsageReading(windows: [UsageWindow(id: "short", label: "5時間", usedPercent: 5)])
+    var snapshot = AccountUsage(state: .ready, reading: reading, updatedAt: now)
+    usage.reflect(["a": snapshot], turns: [:])
+    let ticket = try #require(usage.begin("a", at: now))
+    usage.finish("a", ticket: ticket, result: .success(reading), at: now)
+    snapshot.updatedAt = now.addingTimeInterval(60)
+    usage.reflect(["a": snapshot], turns: [:])
+    #expect(usage.begin("a", at: now.addingTimeInterval(299)) == nil)
+    #expect(usage.begin("a", at: now.addingTimeInterval(300)) != nil)
+  }
+
   @Test func overridesOldRepliesAndExpiresOnlyTheResetWindow() throws {
     let usage = UsageStore()
     let ticket = try #require(usage.begin("personal", at: now))

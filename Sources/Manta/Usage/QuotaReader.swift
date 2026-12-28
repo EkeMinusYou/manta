@@ -3,13 +3,12 @@ import Foundation
 
 enum QuotaReader {
   static func read(_ account: Account, home: URL, executable: URL) throws -> UsageReading {
-    guard account.provider != .claude else { return UsageReading() }
     if account.provider == .go, let link = account.link, !link.sharesOpenCode {
       throw MantaError("OpenCode Go の API キー連携では使用枠を取得できません。")
     }
     let directory = try accountDirectory(account, home: home)
     var environment = AgentRun.environment(account, home: home)
-    environment["HOME"] = directory.path
+    if account.provider != .claude { environment["HOME"] = directory.path }
     environment["SSH_AUTH_SOCK"] = nil
     if account.provider != .codex {
       try account.link?.configure(account.provider, executable: executable, environment: &environment)
@@ -61,7 +60,18 @@ enum QuotaReader {
       try account.link?.verifyOpenCode()
       return reading
     case .claude:
-      return UsageReading()
+      environment["TZ"] = "UTC"
+      environment["LANG"] = "en_US.UTF-8"
+      environment["LC_ALL"] = "en_US.UTF-8"
+      environment["DISABLE_AUTOUPDATER"] = "1"
+      environment["DISABLE_TELEMETRY"] = "1"
+      environment["DISABLE_ERROR_REPORTING"] = "1"
+      let process = command([
+        "--restricted", "--strict-mcp-config", "--settings", #"{"disableAllHooks":true}"#,
+        "--tools", "", "--no-session-persistence", "--output-format", "json",
+        "--max-turns", "0", "-p", "/usage",
+      ])
+      return try claude(output(process, timeout: 15))
     }
   }
 

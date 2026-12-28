@@ -5,7 +5,6 @@ struct UsageBar: View {
 
   @EnvironmentObject private var store: Store
   @Environment(\.display) private var display
-  @Environment(\.scenePhase) private var phase
   @ObservedObject var usage: UsageStore
   let accounts: [Account]
   @State private var selected: Account?
@@ -15,7 +14,6 @@ struct UsageBar: View {
     let rows = accounts.map {
       UsageSummary(account: $0, usage: usage, botID: store.selected, at: now)
     }
-    let refreshable = accounts.contains { $0.provider != .claude }
     let loading = rows.contains { $0.quota.loading }
     VStack(spacing: 0) {
       Hairline()
@@ -69,27 +67,25 @@ struct UsageBar: View {
           .layoutPriority(-1)
           .foregroundStyle(Color.mantaMuted)
         }
-        if refreshable {
-          Button {
-            Task { await store.refreshUsage(force: true) }
-          } label: {
-            if loading {
-              ProgressView().controlSize(.small)
-            } else {
-              Image(systemName: "arrow.clockwise")
-            }
+        Button {
+          Task { await store.refreshUsage(force: true) }
+        } label: {
+          if loading {
+            ProgressView().controlSize(.small)
+          } else {
+            Image(systemName: "arrow.clockwise")
           }
-          .mantaButtonStyle(PanelButton()).disabled(loading)
-          .accessibilityLabel("使用量を更新").help("使用量を更新")
         }
+        .mantaButtonStyle(PanelButton()).disabled(loading)
+        .accessibilityLabel("使用量を更新").help("使用量を更新")
       }
       .font(display.ui(12, .medium)).monospacedDigit().lineLimit(1)
       .padding(.horizontal, 14).frame(height: 35)
     }
     .background(Color.mantaInspector)
     .onChange(of: accounts) { selected = nil }
-    .task(id: phase == .active ? accounts : []) {
-      guard phase == .active, store.readUsage != nil else { return }
+    .task(id: accounts) {
+      guard store.readUsage != nil else { return }
       while !Task.isCancelled {
         now = Date()
         await store.refreshUsage()

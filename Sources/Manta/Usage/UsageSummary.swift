@@ -47,7 +47,6 @@ struct UsageSummary: Identifiable {
     if problem != nil { return groups.isEmpty ? "取得できません" : "前回の値" }
     if !groups.isEmpty { return nil }
     if let credits = quota.reading.credits { return "クレジット \(credits)" }
-    if account.provider == .claude { return "会話時に更新" }
     return quota.loading ? "取得中…" : "更新待ち"
   }
 }

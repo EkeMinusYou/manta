@@ -79,17 +79,15 @@ struct UsageDetails: View {
             Label("アカウント設定", systemImage: "gearshape")
           }
           Spacer()
-          if account.provider != .claude {
-            Button {
-              Task { await store.refreshUsage(accountID: account.id, force: true) }
-            } label: {
-              if summary.quota.loading {
-                ProgressView().controlSize(.small)
-              } else {
-                Label(summary.problem == nil ? "更新" : "再試行", systemImage: "arrow.clockwise")
-              }
-            }.disabled(summary.quota.loading)
-          }
+          Button {
+            Task { await store.refreshUsage(accountID: account.id, force: true) }
+          } label: {
+            if summary.quota.loading {
+              ProgressView().controlSize(.small)
+            } else {
+              Label(summary.problem == nil ? "更新" : "再試行", systemImage: "arrow.clockwise")
+            }
+          }.disabled(summary.quota.loading)
         }.mantaButtonStyle(.manta(.link)).padding(.horizontal, 16).frame(height: 56)
       }
       .task(id: account.id) {
@@ -132,11 +130,7 @@ struct UsageDetails: View {
           .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
       }
     } else if summary.groups.isEmpty && summary.quota.reading.credits == nil {
-      Text(
-        summary.account.provider == .claude
-          ? "Claude Code が会話や作業中に通知した使用枠を表示します。"
-          : summary.quota.loading ? "使用量を取得しています…" : "最新の使用量を確認してください。"
-      )
+      Text(summary.quota.loading ? "使用量を取得しています…" : "最新の使用量を確認してください。")
       .font(display.ui(13)).lineSpacing(4).foregroundStyle(Color.mantaMuted)
       .fixedSize(horizontal: false, vertical: true)
     }

@@ -4,6 +4,34 @@ import Testing
 @testable import Manta
 
 struct QuotaReaderTests {
+  @Test func claudeReadsLocalUsageWithoutStartingAConversation() throws {
+    let fixture = try Fixture(
+      .claude,
+      #"""
+      [ "$TZ" = UTC ] && [ "$(/bin/pwd -P)" = "$(cd "$CLAUDE_CONFIG_DIR" && /bin/pwd -P)" ] || exit 2
+      [ "$1" = --restricted ] && [ "$2" = --strict-mcp-config ] && [ "$5" = --tools ] && [ -z "$6" ] || exit 3
+      [ "$7" = --no-session-persistence ] && [ "${10} ${11} ${12} ${13}" = "--max-turns 0 -p /usage" ] || exit 4
+      printf '%s\n' '{"local_command":"usage","is_error":false,"num_turns":0,"result":"Current session: 0% used\nCurrent week (all models): 100% used · resets Jan 4, 2027 at 2pm (UTC)"}'
+      """#)
+    defer { fixture.remove() }
+    let windows = try fixture.read().windows
+    #expect(windows.map(\.id) == ["claude/five_hour", "claude/seven_day"])
+    #expect(windows.map(\.usedPercent) == [0, 100])
+    #expect(windows.map(\.limited) == [false, true])
+    #expect(windows.last?.resetsAt == ISO8601DateFormatter().date(from: "2027-01-04T14:00:00Z"))
+  }
+
+  @Test func claudeValidatesCommandAndResetTime() throws {
+    let json = #"{"local_command":"usage","is_error":false,"num_turns":0,"result":"Current session: 14% used · resets Dec 29 at 1:50am (UTC)"}"#
+    let now = try #require(ISO8601DateFormatter().date(from: "2026-12-29T00:00:00Z"))
+    let reading = try QuotaReader.claude(Data(json.utf8), now: now)
+    #expect(reading.windows.first?.resetsAt == now.addingTimeInterval(6600))
+    for (key, value) in [("usage", "help"), ("false", "true"), (":0,", ":1,"), ("14%", "101%")] {
+      let invalid = json.replacingOccurrences(of: key, with: value)
+      #expect(throws: MantaError.self) { _ = try QuotaReader.claude(Data(invalid.utf8)) }
+    }
+  }
+
   @Test func codexReadsOnlyAccountRateLimits() throws {
     let fixture = try Fixture(
       .codex,

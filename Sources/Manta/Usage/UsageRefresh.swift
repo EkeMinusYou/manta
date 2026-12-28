@@ -48,7 +48,7 @@ extension Store {
     guard let readUsage, let bot else { return }
     let botID = bot.id
     let requests = usageAccounts.filter {
-      $0.provider != .claude && (accountID == nil || accountID == $0.id)
+      accountID == nil || accountID == $0.id
     }
     await withTaskGroup(of: Void.self) { group in
       for (index, account) in requests.enumerated() {
@@ -98,7 +98,10 @@ extension Store {
       } catch let error as MantaError {
         return .failure(error)
       } catch is WorkspaceError {
-        return .failure(MantaError("Antigravity のログインと専用キーチェーンを確認してください。"))
+        let help = account.provider == .agy
+          ? "Antigravity のログインと専用キーチェーンを確認してください。"
+          : account.provider.title + " のログインと使用するアカウントを確認してください。"
+        return .failure(MantaError(help))
       } catch {
         return .failure(MantaError("使用量を取得できませんでした。時間をおいて再試行してください。"))
       }

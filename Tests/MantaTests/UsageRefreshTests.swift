@@ -67,9 +67,12 @@ struct UsageRefreshTests {
     await store.refreshUsage()
     await store.refreshUsage()
     await store.refreshUsage(accountID: work.id, force: true)
-    #expect(Set(store.usage.accounts.keys) == [personal.id, go.id])
+    #expect(Set(store.usage.accounts.keys) == [personal.id, claude.id, go.id])
     #expect(store.usage.accounts[personal.id]?.reading.windows.first?.usedPercent == 25)
-    for account in [work, claude, agy] {
+    #expect(store.usage.accounts[claude.id]?.reading.windows.first?.usedPercent == 25)
+    await store.refreshUsage(accountID: claude.id, force: true)
+    #expect(store.usage.accounts[claude.id]?.reading.windows.first?.usedPercent == 55)
+    for account in [work, agy] {
       let folder = AgentRun.accountDirectory(account, home: root)
       #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
     }

@@ -26,7 +26,7 @@ struct AccountUsage: Codable {
   func needsRefresh(at date: Date) -> Bool {
     guard !loading else { return false }
     let last = max(updatedAt ?? .distantPast, attemptedAt ?? .distantPast)
-    if date.timeIntervalSince(last) >= 300 { return true }
+    guard let attemptedAt, date.timeIntervalSince(attemptedAt) < 300 else { return true }
     return reading.windows.contains { window in
       guard let reset = window.resetsAt else { return false }
       return reset > last && reset <= date
@@ -49,7 +49,10 @@ final class UsageStore: ObservableObject {
     if self.turns != turns { self.turns = turns }
     for (id, value) in values where accounts[id]?.loading != true &&
       (accounts[id]?.updatedAt ?? .distantPast) < (value.updatedAt ?? .distantPast) {
-      accounts[id] = value
+      var incoming = value
+      // Runtime notifications must not reset the UI's independent polling schedule.
+      incoming.attemptedAt = accounts[id]?.attemptedAt
+      accounts[id] = incoming
     }
   }
 

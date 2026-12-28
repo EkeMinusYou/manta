@@ -627,11 +627,12 @@ enum Preview {
         UsageWindow(id: "week", label: "週間", usedPercent: 88.5),
         UsageWindow(id: "month", label: "月間", usedPercent: 100, limited: true),
       ]), accountID: go.id, botID: bot.id, jobID: nil)
+    store.usage.receive(UsageReading(windows: limits), accountID: work.id, botID: bot.id, jobID: nil)
     try render(ContentView(), store, "usage-multiple", 1720, 960, dark: true)
     try render(ContentView(), store, "usage-multiple-compact", 860, 600)
     try render(UsageDetails(usage: store.usage, accountID: go.id), store, "usage-limits", 400, 332)
     try render(
-      UsageDetails(usage: store.usage, accountID: work.id), store, "usage-claude", 400, 224)
+      UsageDetails(usage: store.usage, accountID: work.id), store, "usage-claude", 400, 278)
     var enlarged = DisplayPreferences()
     enlarged.uiScale = 120
     store.setAppearance(enlarged)
