@@ -31,7 +31,6 @@ struct AutomationPanel: View {
   @ObservedObject var scheduler: Scheduler
   @EnvironmentObject private var store: Store
   let botID: String
-  @State private var editing: Automation?
   @State var showingHistory = false
   @State private var expanded: String?
   @State private var hovered: String?
@@ -50,18 +49,14 @@ struct AutomationPanel: View {
     let finished = sorted.filter { $0.nextRunAt == nil }
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 16) {
-        InspectorHeading(title: "予約", action: "予約を追加") {
-          editing = Automation(botID: botID)
-        }
+        Text("予約").font(display.ui(18, .bold)).accessibilityAddTraits(.isHeader)
         Button("すべてのスケジュール") { store.navigate(.schedules) }.mantaButtonStyle(.manta(.link))
         if let error = scheduler.error {
           Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Color.mantaWarning)
         }
         if upcoming.isEmpty {
-          Text("次の予約はありません。明日のリリース確認や、毎週の進捗報告を予約できます。")
+          Text("次の予約はありません。チャットで「毎週金曜の17時に週報をまとめて」のように伝えると、予約案が届きます。")
             .lineSpacing(5).foregroundStyle(Color.mantaMuted).padding(.horizontal, 4)
-          Button("予約を追加…") { editing = Automation(botID: botID) }
-            .mantaButtonStyle(.manta(.secondary))
         } else {
           heading("次の実行")
           ForEach(upcoming) { entry in
@@ -88,9 +83,6 @@ struct AutomationPanel: View {
           }
         }
       }.padding(.horizontal, 17).padding(.vertical, 20)
-    }
-    .mantaSheet(item: $editing) { value in
-      AutomationEditor(value: value, scheduler: scheduler)
     }
   }
 

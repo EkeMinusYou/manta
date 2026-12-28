@@ -665,7 +665,7 @@ enum Preview {
       project: projects[0], startsAt: tomorrow.addingTimeInterval(15 * 3600))
     try render(ContentView(detail: .automation), store, "schedules-empty", 860, 600)
     try render(
-      AutomationEditor(value: Automation(botID: bot.id), scheduler: scheduler), store,
+      AutomationEditor(value: release, scheduler: scheduler), store,
       "new-schedule", 560, 552)
     let older = Automation(
       botID: bot.id, name: "リリース前のチェック", prompt: "差分を確認して。", startsAt: yesterday)

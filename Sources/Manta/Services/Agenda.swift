@@ -113,8 +113,7 @@ private struct UpcomingReservations: View {
     Hairline().padding(.vertical, 6)
     DeskTitle("次の予約", size: 17)
     if entries.isEmpty {
-      DeskNote("予約された仕事はありません。")
-      Button("仕事を予約") { store.editSchedule() }.mantaButtonStyle(.manta(.link))
+      DeskNote("予約はありません。チャットで日時と依頼内容を伝えると、Bot が予約案を作ります。")
     } else {
       ForEach(entries.prefix(3)) { entry in ScheduleRow(entry: entry, compact: true) }
       Button("スケジュールを開く") { store.navigate(.schedules) }.mantaButtonStyle(.manta(.link))

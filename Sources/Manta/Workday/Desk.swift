@@ -66,8 +66,6 @@ struct DeskHeader: View {
         .mantaButtonStyle(.manta(.primary)).labelStyle(.titleAndIcon)
     case .schedules:
       link(.requests)
-      Button { store.editSchedule() } label: { Label("予約を追加", systemImage: "plus") }
-        .mantaButtonStyle(.manta(.primary)).labelStyle(.titleAndIcon)
     case .profile:
       link(.requests)
       link(.schedules)

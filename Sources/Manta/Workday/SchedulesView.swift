@@ -34,8 +34,8 @@ struct SchedulesView: View {
       }
       if let error = scheduler.error { DeskNote(error, warning: true) }
       if entries.isEmpty && scheduler.error == nil {
-        DeskNote("一度だけの作業も、毎週決まった時間の仕事も予約できます。担当や実行日時は後から変更できます。")
-        Button("予約を追加") { store.editSchedule() }.mantaButtonStyle(.manta(.secondary))
+        DeskNote("チャットで「毎週金曜の17時に週報をまとめて」と頼んでみましょう。\nBot が作った予約案を確認して登録できます。")
+        Button("メインチャットを開く") { store.navigate(.chat) }.mantaButtonStyle(.manta(.link))
       }
       section("次の実行", entries.filter { $0.enabled && $0.nextRunAt != nil })
       section("停止中", entries.filter { !$0.enabled && $0.nextRunAt != nil })

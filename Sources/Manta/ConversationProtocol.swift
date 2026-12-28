@@ -290,7 +290,7 @@ extension Turn {
       Omit this for ordinary questions, acknowledgements, translations of a phrase and conversation.
       """
     let reservation = scheduled == nil ? """
-      If the user asks to schedule new work for a future time, ask for missing timing details or propose one reservation for their review:
+      If the user asks to schedule future work, including repeating something discussed earlier, use the conversation to write a self-contained task that can run without this chat. Ask about missing timing or scope. When clear, propose one reservation for review without claiming it is already scheduled:
       \(prefix){"schedule":{"name":"short label","prompt":"self-contained instructions for each run","start":"yyyy-MM-dd HH:mm","recurrence":"once"}}
       The start is the first future occurrence in the local time zone. Recurrence must be exactly once, daily, weekdays, or weekly. Optional schedule.owner is a bot name only if explicitly supplied by the user. Do not add project, task or resultTitle for a reservation. Do not include private notes or secrets. The schedule is only a draft until the user saves it. For existing schedules, direct them to スケジュール to review and edit.
       Local time: \(ScheduleSuggestion.localTime(in: .current).string(from: Date())) (\(TimeZone.current.identifier)).

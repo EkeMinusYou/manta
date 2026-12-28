@@ -48,7 +48,7 @@ struct AutomationEditor: View {
       return "一時停止中です。予約を保存してから一覧で再開できます。"
     }
     if existing == nil {
-      return "Manta の起動中に実行します。終了中に逃した予定は次の起動時に1回実行します。"
+      return "Manta を閉じても Runtime が動いていれば実行します。休止中に過ぎた予定は再開時に1回実行します。"
     }
     return value.project == nil
       ? "Bot が会話で回答します。作業の委任には確認が必要です。"
@@ -57,7 +57,7 @@ struct AutomationEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text(existing == nil ? "予約を追加" : "予約を編集")
+      Text(existing == nil ? "予約内容を確認" : "予約を編集")
         .font(display.ui(19, .bold)).frame(height: 58).padding(.horizontal, 26)
       ScrollView {
         VStack(alignment: .leading, spacing: 9) {

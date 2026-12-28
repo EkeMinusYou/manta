@@ -153,10 +153,7 @@ struct Dashboard: View {
       Button("Bot を作成") { store.sheet = .newBot }.mantaButtonStyle(.manta(.secondary))
     } else {
       DeskNote("今は実行中の仕事がありません。")
-      HStack {
-        Button("新規タスク") { store.sheet = .work }.mantaButtonStyle(.manta(.secondary))
-        Button("仕事を予約") { store.editSchedule() }.mantaButtonStyle(.manta(.link))
-      }
+      Button("新規タスク") { store.sheet = .work }.mantaButtonStyle(.manta(.secondary))
     }
   }
 }

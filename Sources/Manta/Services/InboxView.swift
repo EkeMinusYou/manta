@@ -154,7 +154,7 @@ struct RelatedItems: View {
         DeskNote("あなた宛てのレビューです。画面を開いても依頼は残ります。")
       case .event:
         DeskTitle("予定の準備", size: 18)
-        Button("準備を予約…") { store.editSchedule(prompt: item.draftReference + " の資料を準備して") }
+        Button("準備を予約…") { store.editSchedule(Automation(botID: "", prompt: item.draftReference + " の資料を準備して")) }
           .mantaButtonStyle(.manta(.secondary))
         DeskNote("変更や出欠の回答はカレンダーで行います。")
       case .mention:

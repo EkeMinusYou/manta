@@ -54,7 +54,6 @@ struct Profile: View {
         DeskTitle("担当する仕事", size: 18)
         Spacer()
         Button("新規タスク") { store.sheet = .work }.mantaButtonStyle(.manta(.link))
-        Button("予約を追加") { store.editSchedule(botID: bot.id) }.mantaButtonStyle(.manta(.link))
       }
       if schedules.isEmpty && active.isEmpty { DeskNote("進行中の仕事や予約はありません。") }
       VStack(spacing: 0) {

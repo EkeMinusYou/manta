@@ -17,6 +17,7 @@ extension Preview {
     try screen("no-chat", .chat)
     try screen("no-services", .services)
     try screen("no-reviews", .reviews)
+    try screen("no-schedules", .schedules)
     try screen("no-requests", .requests)
     let personal = Account(provider: .codex, name: "personal")
     let work = Account(provider: .claude, name: "work")
@@ -130,7 +131,8 @@ extension Preview {
       store.scheduler.finish(id, result: "リリースは3件でした。\n\n来週はログイン画面の表示を確認します。")
     }, upkeep: { _ in })
     var reassigned = weekly
-    reassigned.startsAt = time(105)
+    reassigned.startsAt = Calendar.current.nextDate(
+      after: now, matching: DateComponents(hour: 9, weekday: 6), matchingPolicy: .nextTime)!
     reassigned.botID = mina.id
     store.scheduler.save(reassigned)
     store.scheduler.save(Automation(botID: sora.id, name: "リリース判定の資料を準備", prompt: "会議資料をまとめて", startsAt: time(13)))

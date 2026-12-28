@@ -144,8 +144,8 @@ extension Store {
     if let id = item.jobID { jobFocus = id }
   }
 
-  func editSchedule(_ entry: Automation? = nil, botID: String = "", prompt: String = "") {
-    editingSchedule = entry ?? Automation(botID: botID, prompt: prompt)
+  func editSchedule(_ entry: Automation) {
+    editingSchedule = entry
     sheet = .schedule
   }
 
@@ -157,7 +157,13 @@ extension Store {
       navigate(.schedule(saved.id))
       return
     }
-    editSchedule(Automation(botID: conversation, prompt: message.text, source: source))
+    if selected == conversation,
+      let proposal = messages.last(where: { $0.requestID == message.id && $0.suggestion != nil })?.suggestion
+    {
+      editSchedule(proposal.draft(from: conversation, messageID: message.id, in: bots, mainBotID: mainBotID))
+    } else {
+      editSchedule(Automation(botID: conversation, prompt: message.text, source: source))
+    }
   }
 }
 

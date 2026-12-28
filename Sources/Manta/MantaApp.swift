@@ -100,9 +100,6 @@ private struct MantaCommands: Commands {
       Button("新規タスク…") { store.sheet = .work }
         .keyboardShortcut("n", modifiers: [.command, .shift])
         .disabled(store.sheet != nil || store.showsSettings)
-      Button("仕事を予約…") { store.editSchedule() }
-        .keyboardShortcut("n", modifiers: [.command, .option])
-        .disabled(store.sheet != nil || store.showsSettings)
     }
     CommandGroup(replacing: .appSettings) {
       Button("設定…") { store.openSettings() }.keyboardShortcut(",")

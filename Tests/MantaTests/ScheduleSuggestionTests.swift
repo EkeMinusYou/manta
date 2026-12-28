@@ -37,6 +37,12 @@ struct ScheduleSuggestionTests {
     let entry = suggestion.draft(from: Library.initialBotID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(entry.botID == mina.id && entry.project == nil)
     #expect(entry.recurrence == .weekly && entry.prompt == "先週との違いを報告")
+    restored.openSchedule(from: original, in: Library.initialBotID)
+    let proposed = try #require(restored.editingSchedule)
+    #expect(proposed.botID == mina.id && proposed.source == entry.source)
+    #expect(proposed.prompt == entry.prompt && proposed.startsAt == entry.startsAt)
+    #expect(proposed.recurrence == .weekly && restored.scheduler.automations.isEmpty)
+    restored.sheet = nil
     #expect(restored.setMainBot(sora.id))
     let afterSwitch = suggestion.draft(from: Library.initialBotID, messageID: user, in: restored.bots,
                                        mainBotID: restored.mainBotID)
@@ -98,7 +104,7 @@ struct ScheduleSuggestionTests {
     defer { try? FileManager.default.removeItem(at: root) }
     let store = Store(home: root, opensMainChat: true)
     store.draft = "書きかけ"
-    store.editSchedule(prompt: "一度だけ作成")
+    store.editSchedule(Automation(botID: "", prompt: "一度だけ作成"))
     let id = try #require(store.editingSchedule?.id)
     let bot = try #require(store.addBot("新しい担当", open: false))
     #expect(store.page == .chat && store.sheet == .schedule)
