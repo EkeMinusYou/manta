@@ -167,30 +167,32 @@ struct AppearancePane: View {
 
   private var sidebar: some View {
     VStack(spacing: materialNotice == nil ? 13 : 9) {
-      HStack(spacing: 0) {
-        VStack(alignment: .leading, spacing: 5) {
-          if display.showsTitle { Text("Manta").font(display.ui(18, .bold)).padding(.leading, 6) }
-          HStack(spacing: 11) {
-            BotAvatar(size: 32)
-            VStack(alignment: .leading, spacing: 2) {
-              Text("ヤッチョ").font(display.ui(13, .bold))
-              if display.showsStatus {
-                Text("1 件の作業を実行中").font(display.ui(11)).foregroundStyle(Color.mantaMuted)
+      GeometryReader { bounds in
+        HStack(spacing: 0) {
+          VStack(alignment: .leading, spacing: 5) {
+            if display.showsTitle { Text("Manta").font(display.ui(18, .bold)).padding(.leading, 6) }
+            HStack(spacing: 11) {
+              BotAvatar(size: 32)
+              VStack(alignment: .leading, spacing: 2) {
+                Text("ヤッチョ").font(display.ui(13, .bold))
+                if display.showsStatus {
+                  Text("1 件の作業を実行中").font(display.ui(11)).foregroundStyle(Color.mantaMuted)
+                }
               }
-            }
-          }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
-            .background(display.sidebarSelection, in: RoundedRectangle(cornerRadius: 8))
+            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+              .background(display.sidebarSelection, in: RoundedRectangle(cornerRadius: 8))
+          }
+          .padding(7).frame(width: min(CGFloat(display.sidebarWidth) * 0.95, 314, bounds.size.width - 164), height: 92)
+          .background(SidebarBackground())
+          VStack(alignment: .leading, spacing: 9) {
+            RoundedRectangle(cornerRadius: 8).fill(display.accent.tint).frame(width: 124, height: 19)
+              .frame(maxWidth: .infinity, alignment: .trailing)
+            Capsule().fill(Color.mantaLine).frame(height: 6)
+            Capsule().fill(Color.mantaLine).frame(width: 110, height: 6)
+          }.padding(.horizontal, 20).frame(maxWidth: .infinity, minHeight: 92).background(
+            Color.mantaCard)
         }
-        .padding(7).frame(width: min(CGFloat(display.sidebarWidth) * 0.95, 314), height: 92)
-        .background(SidebarBackground())
-        VStack(alignment: .leading, spacing: 9) {
-          RoundedRectangle(cornerRadius: 8).fill(display.accent.tint).frame(width: 124, height: 19)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-          Capsule().fill(Color.mantaLine).frame(height: 6)
-          Capsule().fill(Color.mantaLine).frame(width: 110, height: 6)
-        }.padding(.horizontal, 20).frame(maxWidth: .infinity, minHeight: 92).background(
-          Color.mantaCard)
-      }
+      }.frame(height: 92)
       .clipShape(RoundedRectangle(cornerRadius: 9))
       .padding(.vertical, 13).padding(.horizontal, 16)
       .background(Color.mantaSettings, in: RoundedRectangle(cornerRadius: 10))
@@ -203,7 +205,7 @@ struct AppearancePane: View {
           label: "サイドバーの背景", selection: value.sidebar,
           items: [(.standard, "標準"), (.tinted, "色付き"), (.translucent, "半透明")]
         )
-        .frame(width: 398)
+        .frame(maxWidth: 398)
       }
       if display.sidebar == .tinted {
         HStack {
@@ -243,7 +245,7 @@ struct AppearancePane: View {
           range: DisplayPreferences.inspectorWidths, step: 10, unit: "pt"
         ).frame(width: 161)
       }
-      Text("会話画面で左右の境界をドラッグして調整できます。ダブルクリックで既定の幅に戻ります。")
+      Text("左の幅は設定画面と共有します。境界をドラッグして調整し、ダブルクリックで既定の幅に戻せます。")
         .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
         .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
       Toggle("アプリ名を表示", isOn: value.showsTitle)

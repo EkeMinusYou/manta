@@ -99,6 +99,13 @@ enum Preview {
     try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat", 1120, 740)
     var colors = DisplayPreferences()
     try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-standard", 1120, 740)
+    for (name, width, saved) in [("compact", 860, 400), ("wide", 1280, 320)] {
+      var resized = colors
+      resized.sidebarWidth = saved
+      store.setAppearance(resized)
+      try render(ContentView(), store, "sync-chat-" + name, CGFloat(width), 740, dark: width < 1000)
+      try render(SettingsView(appearanceTab: .sidebar), store, "sync-settings-" + name, CGFloat(width), 740, dark: width < 1000)
+    }
     colors.sidebar = .translucent
     colors.material = .menu
     store.setAppearance(colors)

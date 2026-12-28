@@ -47,6 +47,23 @@ struct PanelLayout {
     }
   }
 
+  struct Resize {
+    let side: Side
+    let initialWidth: CGFloat
+    let translation: CGFloat
+  }
+
+  func applying(_ resize: Resize?) -> Self {
+    guard let resize else { return self }
+    return resized(resize.side, from: resize.initialWidth, by: resize.translation)
+  }
+
+  // Settings always needs navigation, even when the conversation sidebar is hidden.
+  static func settings(width: CGFloat, window: Self?, preferences: DisplayPreferences) -> Self {
+    if let window, window.sidebar > 0 { return window }
+    return Self(width: width, sidebarVisible: true, inspectorVisible: false, preferences: preferences)
+  }
+
   func resized(_ side: Side, from initialWidth: CGFloat, by delta: CGFloat) -> Self {
     guard self[side] > 0 else { return self }
     var result = self

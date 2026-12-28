@@ -40,14 +40,8 @@ struct ContentView: View {
   @State var focusedJobID: String?
   @State private var hideAutomaticWork = false
   @State private var adjustingWidth = false
-  @State private var resize: PanelResize?
+  @State private var resize: PanelLayout.Resize?
   @State private var showAgenda = false
-
-  private struct PanelResize {
-    let side: PanelLayout.Side
-    let initialWidth: CGFloat
-    let translation: CGFloat
-  }
 
   private var running: Int { store.jobs.filter(\.active).count }
 
@@ -61,9 +55,7 @@ struct ContentView: View {
       let fittedPanels = PanelLayout(
         width: geometry.size.width, sidebarVisible: sidebarVisible,
         inspectorVisible: inspector, preferences: display)
-      let panels = resize.map {
-        fittedPanels.resized($0.side, from: $0.initialWidth, by: $0.translation)
-      } ?? fittedPanels
+      let panels = fittedPanels.applying(resize)
       let showSidebar = panels.sidebar > 0
       let layout = ConversationLayout(
         width: panels.conversation, height: geometry.size.height, preference: store.readingWidth)
@@ -73,7 +65,7 @@ struct ContentView: View {
           if showSidebar {
             DeskSidebar(hub: store.services, height: geometry.size.height - 36) { sidebarVisible = false }
               .frame(width: panels.sidebar - 1)
-            divider(.sidebar, panels: fittedPanels, visibleWidth: panels.sidebar)
+            PanelDivider(side: .sidebar, panels: fittedPanels, resize: $resize)
           }
           if direct {
             VStack(spacing: 0) {
@@ -111,7 +103,7 @@ struct ContentView: View {
             .onChange(of: panels.conversation, initial: true) { store.viewport.width = panels.conversation }
             .background(Color.mantaSurface)
             if let detail, let bot = store.bot, panels.inspector > 0 {
-              divider(.inspector, panels: fittedPanels, visibleWidth: panels.inspector)
+              PanelDivider(side: .inspector, panels: fittedPanels, resize: $resize)
               detailPanel(detail, bot)
                 .frame(width: panels.inspector - 1)
             }
@@ -130,7 +122,7 @@ struct ContentView: View {
                   .environment(\.conversationLayout, layout)
                   .onChange(of: panels.conversation, initial: true) { store.viewport.width = panels.conversation }
                 if panels.inspector > 0 {
-                  divider(.inspector, panels: fittedPanels, visibleWidth: panels.inspector)
+                  PanelDivider(side: .inspector, panels: fittedPanels, resize: $resize)
                   DeskInspector()
                     .frame(width: panels.inspector - 1)
                     .frame(maxHeight: .infinity, alignment: .top)
@@ -145,6 +137,15 @@ struct ContentView: View {
             .id(store.selected)
         } else if !direct {
           ServiceFooter()
+        }
+      }
+      .opacity(store.showsSettings ? 0 : 1)
+      .disabled(store.showsSettings)
+      .allowsHitTesting(!store.showsSettings)
+      .accessibilityHidden(store.showsSettings)
+      .overlay {
+        if store.showsSettings {
+          SettingsView(windowPanels: fittedPanels)
         }
       }
     }
@@ -176,48 +177,6 @@ struct ContentView: View {
       if now == 0 { hideAutomaticWork = false }
       if before == 0 && now > 0 && detail == nil && !hideAutomaticWork { detail = .work }
     }
-  }
-
-  private func divider(
-    _ side: PanelLayout.Side, panels: PanelLayout, visibleWidth: CGFloat
-  ) -> some View {
-    PanelDivider(
-      label: side == .sidebar ? "左サイドバーの幅" : "右サイドバーの幅",
-      width: Int(visibleWidth)
-    ) { translation, ended in
-      let initial = resize.flatMap { $0.side == side ? $0.initialWidth : nil } ?? panels[side]
-      guard ended else {
-        resize = PanelResize(side: side, initialWidth: initial, translation: translation)
-        return
-      }
-      resize = nil
-      let width = panels.resized(side, from: initial, by: translation)[side]
-      if width != panels[side] { savePanelWidth(Int(width), for: side) }
-    } cancel: {
-      if resize?.side == side { resize = nil }
-    } reset: {
-      savePanelWidth(nil, for: side)
-    } adjust: { points in
-      let delta = CGFloat(side == .sidebar ? points : -points)
-      let width = panels.resized(side, from: panels[side], by: delta)[side]
-      if width != panels[side] { savePanelWidth(Int(width), for: side) }
-    }
-    .zIndex(1)
-  }
-
-  private func savePanelWidth(_ width: Int?, for side: PanelLayout.Side) {
-    var preferences = store.appearance
-    switch side {
-    case .sidebar:
-      preferences.sidebarWidth = width ?? DisplayPreferences().sidebarWidth
-    case .inspector:
-      if let width {
-        preferences.inspectorWidth = width
-      } else {
-        preferences.inspectorWidthOverride = nil
-      }
-    }
-    store.setAppearance(preferences)
   }
 
   private func setup(_ bot: Bot?) -> some View {
@@ -335,66 +294,5 @@ struct ContentView: View {
         }
       }.id(bot.id).frame(maxHeight: .infinity, alignment: .top)
     }.background(Color.mantaInspector)
-  }
-}
-
-private struct PanelDivider: View {
-  @Environment(\.display) private var display
-  @GestureState private var dragging = false
-  @State private var hovered = false
-
-  let label: String
-  let width: Int
-  let drag: (CGFloat, Bool) -> Void
-  let cancel: () -> Void
-  let reset: () -> Void
-  let adjust: (Int) -> Void
-
-  var body: some View {
-    Color.mantaLine.frame(width: 1)
-      .overlay {
-        Rectangle()
-          .fill(.clear)
-          .frame(width: 12)
-          .overlay {
-            if hovered || dragging { display.accent.ink.frame(width: 2) }
-          }
-          .contentShape(Rectangle())
-          .onHover { inside in
-            hovered = inside
-            updateCursor(resizing: inside || dragging)
-          }
-          .onTapGesture(count: 2, perform: reset)
-          .simultaneousGesture(
-            DragGesture(minimumDistance: 3, coordinateSpace: .named("windowContent"))
-              .updating($dragging) { _, active, _ in active = true }
-              .onChanged { drag($0.translation.width, false) }
-              .onEnded { drag($0.translation.width, true) }
-          )
-      }
-      .onChange(of: dragging) { _, active in
-        updateCursor(resizing: hovered || active)
-        if !active { cancel() }
-      }
-      .onDisappear {
-        if hovered || dragging { updateCursor(resizing: false) }
-        cancel()
-      }
-      .help("ドラッグで幅を調整 · ダブルクリックで既定に戻す")
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel(label)
-      .accessibilityValue("\(width) pt")
-      .accessibilityAdjustableAction { direction in
-        switch direction {
-        case .increment: adjust(12)
-        case .decrement: adjust(-12)
-        @unknown default: break
-        }
-      }
-      .accessibilityAction(named: "既定の幅に戻す", reset)
-  }
-
-  private func updateCursor(resizing: Bool) {
-    (resizing ? NSCursor.resizeLeftRight : NSCursor.arrow).set()
   }
 }

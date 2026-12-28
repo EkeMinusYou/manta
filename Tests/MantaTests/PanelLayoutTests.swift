@@ -4,6 +4,37 @@ import Testing
 @testable import Manta
 
 struct PanelLayoutTests {
+  @Test func settingsSharesVisibleWidthAndDragLimitsWithTheWindow() {
+    var preferences = DisplayPreferences()
+    preferences.sidebarWidth = 380
+    preferences.inspectorWidth = 470
+    for width: CGFloat in [740, 860, 1080, 1240, 1600] {
+      for inspector in [false, true] {
+        let window = PanelLayout(width: width, sidebarVisible: true, inspectorVisible: inspector,
+                                 preferences: preferences)
+        let settings = PanelLayout.settings(width: width, window: window, preferences: preferences)
+        if window.sidebarCollapsed {
+          #expect(settings.sidebar == min(380, width - 500))
+          continue
+        }
+        #expect(settings.sidebar == window.sidebar)
+        for change: CGFloat in [-180, -15, 85] {
+          let drag = PanelLayout.Resize(side: .sidebar, initialWidth: settings.sidebar, translation: change)
+          let resized = settings.applying(drag)
+          #expect(resized.sidebar == window.applying(drag).sidebar)
+          var saved = preferences
+          saved.sidebarWidth = Int(resized.sidebar)
+          let reopened = PanelLayout(width: width, sidebarVisible: true, inspectorVisible: inspector,
+                                     preferences: saved)
+          #expect(reopened.sidebar == resized.sidebar)
+        }
+      }
+    }
+    let hidden = PanelLayout(width: 1280, sidebarVisible: false, inspectorVisible: false, preferences: preferences)
+    #expect(PanelLayout.settings(width: 1280, window: hidden, preferences: preferences).sidebar == 380)
+    #expect(hidden.sidebar == 0)
+  }
+
   @Test func defaultsKeepTheExistingPaneWidths() {
     let preferences = DisplayPreferences()
     let regular = PanelLayout(

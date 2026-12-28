@@ -37,6 +37,8 @@ struct SettingsView: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @State var appearanceTab = AppearanceTab.theme
+  var windowPanels: PanelLayout?
+  @State private var resize: PanelLayout.Resize?
   @State private var draft: Bot?
   @State private var addedProjects: [Project] = []
   @State private var destination: Destination?
@@ -75,12 +77,14 @@ struct SettingsView: View {
 
   var body: some View {
     GeometryReader { geometry in
-      let sidebar = geometry.size.width < 1000 ? 200.0 : 240.0
-      let margin = geometry.size.width < 1000 ? 28.0 : 40.0
-      let width = min(800, geometry.size.width - sidebar - 2 * margin - 1)
+      let panels = PanelLayout.settings(width: geometry.size.width, window: windowPanels, preferences: display)
+      let sidebar = panels.applying(resize).sidebar
+      let available = geometry.size.width - sidebar
+      let margin = min(geometry.size.width < 1000 ? 28.0 : 40.0, max(16, (available - 520) / 2))
+      let width = min(800, available - 2 * margin)
       HStack(spacing: 0) {
-        navigation(compact: geometry.size.height < 700).frame(width: sidebar)
-        Hairline(vertical: true)
+        navigation(compact: geometry.size.height < 700).frame(width: sidebar - 1)
+        PanelDivider(side: .sidebar, panels: panels, resize: $resize)
         VStack(spacing: 0) {
           heading
             .frame(maxWidth: width)

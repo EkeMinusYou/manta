@@ -58,14 +58,7 @@ private struct MantaWindow: View {
   @ObservedObject var store: Store
 
   var body: some View {
-    ZStack {
-      ContentView()
-        .opacity(store.showsSettings ? 0 : 1)
-        .disabled(store.showsSettings)
-        .allowsHitTesting(!store.showsSettings)
-        .accessibilityHidden(store.showsSettings)
-      if store.showsSettings { SettingsView() }
-    }
+    ContentView()
     .coordinateSpace(name: "windowContent")
     .interfaceZoom(store.appearance.zoomFactor)
     .frame(minWidth: max(860, 740 * store.appearance.zoomFactor),
