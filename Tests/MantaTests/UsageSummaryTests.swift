@@ -8,6 +8,20 @@ struct UsageSummaryTests {
   private let account = Account(provider: .agy, name: "office")
   private let now = Date(timeIntervalSince1970: 1_900_000_000)
 
+  @Test func usageLabelsOmitEmailAndKeepDistinctAccountsIdentifiable() {
+    let first = Account(provider: .codex, name: "a@example.com")
+    let second = Account(provider: .codex, name: "b@example.com")
+    let team = CLILink(
+      provider: .go, directory: FileManager.default.temporaryDirectory,
+      subject: "demo", label: "work@example.com · Studio").account()
+    #expect(first.usageLabel(in: [first]) == "Codex")
+    #expect(first.usageLabel(in: [second, first]) == "Codex 1")
+    #expect(second.usageLabel(in: [first, second]) == "Codex 2")
+    #expect(team.usageLabel(in: [team]) == "OpenCode Go · Studio")
+    #expect(account.usageLabel(in: [account]) == "Antigravity · office")
+    #expect(team.label == "OpenCode Go · work@example.com · Studio")
+  }
+
   @Test func combinesRelatedWindowsAndKeepsUnknownRatesDistinctFromZero() throws {
     let usage = UsageStore()
     usage.receive(

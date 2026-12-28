@@ -1,5 +1,20 @@
 import Foundation
 
+extension Account {
+  private var usageTitle: String {
+    label.components(separatedBy: " · ").filter { !$0.contains("@") }.joined(separator: " · ")
+  }
+
+  func usageLabel(in accounts: [Account]) -> String {
+    let title = usageTitle
+    let matches = accounts.filter { $0.provider == provider && $0.usageTitle == title }
+    guard matches.count > 1, let index = matches.map(\.id).sorted().firstIndex(of: id) else {
+      return title
+    }
+    return "\(title) \(index + 1)"
+  }
+}
+
 struct UsageGroup: Identifiable {
   let name: String?
   var windows: [UsageWindow]

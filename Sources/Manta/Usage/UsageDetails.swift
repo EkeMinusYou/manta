@@ -30,9 +30,9 @@ struct UsageDetails: View {
           if accounts.count > 1 {
             ChoiceMenu(
               label: "使用量を表示するアカウント", selection: $accountID,
-              options: accounts.map(DropdownOption.account), style: .inline)
+              options: accounts.map { DropdownOption($0.id, $0.usageLabel(in: accounts)) }, style: .inline)
           } else {
-            Text(account.label)
+            Text(account.usageLabel(in: accounts))
           }
           Spacer(minLength: 0)
           if let plan = summary.quota.reading.plan, !plan.isEmpty {
@@ -41,7 +41,7 @@ struct UsageDetails: View {
           }
         }
         .font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
-        .help(account.label).frame(minHeight: 27)
+        .help(account.usageLabel(in: accounts)).frame(minHeight: 27)
         .padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 16)
         ScrollView {
           VStack(alignment: .leading, spacing: summary.groups.count > 1 ? 12 : 20) {

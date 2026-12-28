@@ -107,7 +107,7 @@ struct UsageBar: View {
       selected = summary.account
     } label: {
       HStack(spacing: 10) {
-        Text(summary.account.label).truncationMode(.middle).frame(maxWidth: 160)
+        Text(summary.account.usageLabel(in: accounts)).truncationMode(.middle).frame(maxWidth: 160)
         if let status = summary.status {
           Text(status).foregroundStyle(Color.mantaWarning)
         }
@@ -121,7 +121,7 @@ struct UsageBar: View {
           Image(systemName: "ellipsis")
         }
       }.font(display.ui(12))
-    }.mantaButtonStyle(PanelButton()).help(summary.account.label + " のすべての使用枠を表示")
+    }.mantaButtonStyle(PanelButton()).help(summary.account.usageLabel(in: accounts) + " のすべての使用枠を表示")
   }
 
   private func summaries(_ rows: [UsageSummary], format: Format) -> some View {
@@ -135,7 +135,7 @@ struct UsageBar: View {
           selected = summary.account
         } label: {
           HStack(spacing: detailed ? 15 : format == .short ? 6 : 9) {
-            Text(summary.account.label)
+            Text(summary.account.usageLabel(in: accounts))
               .font(display.ui(12, .semibold))
               .frame(maxWidth: detailed ? 200 : 155, alignment: .leading)
               .truncationMode(.middle)
@@ -172,7 +172,7 @@ struct UsageBar: View {
           .font(display.ui(12)).foregroundStyle(Color.mantaInk)
           .fixedSize().contentShape(Rectangle())
         }
-        .mantaButtonStyle(PanelButton()).help(summary.account.label + " の内訳を開く")
+        .mantaButtonStyle(PanelButton()).help(summary.account.usageLabel(in: accounts) + " の内訳を開く")
       }
     }.fixedSize()
   }

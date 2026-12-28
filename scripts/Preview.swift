@@ -592,7 +592,11 @@ enum Preview {
       store.setAppearance(DisplayPreferences())
     }
     let agy = Account(provider: .agy, name: "work")
-    let go = Account(provider: .go, name: "team")
+    let go = Account(provider: .go, name: "team@example.com · Studio")
+    if let index = store.library.accounts.firstIndex(where: { $0.id == work.id }) {
+      store.library.accounts[index].link = CLILink(
+        provider: work.provider, directory: store.home, subject: "demo", label: "work@example.com")
+    }
     store.library.accounts += [agy, go]
     store.library.bots[0].allowed = [agy.id]
     store.library.bots[0].main.accountID = agy.id
