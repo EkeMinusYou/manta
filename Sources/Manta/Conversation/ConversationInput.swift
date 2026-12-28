@@ -45,7 +45,8 @@ struct ConversationInput: NSViewRepresentable {
     context.coordinator.input = input
     let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
     if scroll.appearance?.name != appearance { scroll.appearance = NSAppearance(named: appearance) }
-    if context.coordinator.display != display {
+    let changedStyle = context.coordinator.display != display
+    if changedStyle {
       context.coordinator.display = display
       let family = display.font.isEmpty ? display.appFont : display.font
       let size = CGFloat(display.fontSize)
@@ -65,7 +66,10 @@ struct ConversationInput: NSViewRepresentable {
         input.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
       }
       input.undoManager?.removeAllActions(withTarget: input)
+      input.refreshMarkers()
       scroll.invalidateIntrinsicContentSize()
+    } else if changedStyle {
+      input.refreshMarkers()
     }
     input.requestFocus(focused)
   }
@@ -108,6 +112,7 @@ struct ConversationInput: NSViewRepresentable {
 
     func textDidChange(_ notification: Notification) {
       guard let input else { return }
+      input.refreshMarkers()
       parent.text = input.string
       input.enclosingScrollView?.invalidateIntrinsicContentSize()
     }
@@ -143,7 +148,7 @@ func isChatPasteShortcut(_ key: String?, modifiers: NSEvent.ModifierFlags, isCom
     && key?.lowercased() == "v"
 }
 
-final class ConversationTextView: NSTextView {
+final class ConversationTextView: ChatTextView {
   var send: ((Bool) -> Void)?
   var skillKey: ((UInt16) -> Bool)?
   var pasteImages: ((NSPasteboard) -> Bool)?
@@ -176,10 +181,26 @@ final class ConversationTextView: NSTextView {
     else { return false }
     switch action {
     case let .send(interrupt): send?(interrupt)
-    case .newline: insertNewline(nil)
+    case .newline: insertChatNewline()
     case .ignore: break
     }
     return true
+  }
+
+  func refreshMarkers() {
+    formatLines(enabled: true, color: textColor ?? .labelColor)
+  }
+
+  func insertChatNewline() {
+    let selection = selectedRange()
+    if !hasMarkedText(), selectedRanges.count == 1, selection.length == 0,
+      let marker = ChatLineMarker.parse(string).last(where: { $0.line.location <= selection.location }),
+      let edit = marker.newline(in: string as NSString, at: selection.location)
+    {
+      insertText(edit.text, replacementRange: edit.range)
+    } else {
+      insertNewline(nil)
+    }
   }
 
   override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {

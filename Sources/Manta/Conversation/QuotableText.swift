@@ -246,7 +246,7 @@ private final class InlineCodeLayoutManager: NSLayoutManager {
   }
 }
 
-final class QuoteTextView: NSTextView, NSTextViewDelegate {
+final class QuoteTextView: ChatTextView, NSTextViewDelegate {
   private static let quoteTitle = "選択範囲を引用"
   private static let unconstrained: CGFloat = 1_000_000
   private let storage = NSTextStorage()
@@ -329,6 +329,7 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
       storage.setAttributedString(rendered)
       applyColors(reusable)
     }
+    formatLines(enabled: style == .sent, color: NSColor(display.textColor))
     source = text
     self.style = style
     self.display = display

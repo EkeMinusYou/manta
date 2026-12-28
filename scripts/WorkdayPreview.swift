@@ -160,6 +160,16 @@ extension Preview {
     try screen("today", .dashboard)
     try render(ContentView(), store, "desk-monitor", 1920, 1080, dark: true)
     try screen("chat", .chat)
+    if names.isEmpty || names.contains(where: { $0.hasPrefix("desk-markers") }) {
+      let previous = store.draft
+      store.draft = "> 金曜の変更点を教えてください。\n- ログイン画面を確認\n- 変更点をまとめる"
+      try screen("markers", .chat)
+      let sent = QuotableText(
+        text: "> 金曜の変更点を教えてください。動作確認の結果も一緒にお願いします。\n- ログイン画面を確認\n- 変更点をまとめる",
+        style: .sent, onQuote: nil)
+      try render(sent.padding(16).background(Color.mantaSurface), store, "desk-markers-sent", 340, 144)
+      store.draft = previous
+    }
     for percent in [80, 110, 140] {
       var display = store.appearance
       display.zoomPercent = percent
