@@ -401,6 +401,40 @@ final class Store: ObservableObject {
     }
   }
 
+  func botsUsing(_ account: Account) -> [Bot] {
+    bots.filter {
+      $0.allowed.contains(account.id) || $0.main.accountID == account.id || $0.worker.accountID == account.id
+    }
+  }
+
+  @discardableResult
+  func removeAccount(_ account: Account) -> Bool {
+    if runtime != nil { return forward(.removeAccount(account)) }
+    guard let index = accounts.firstIndex(of: account) else {
+      error = "このアカウントの登録状況が変わりました。一覧を確認してください。"
+      return false
+    }
+    let users = botsUsing(account)
+    guard users.isEmpty else {
+      error = users.map(\.name).joined(separator: "、") + " の「基本」で利用許可を外して保存してください。"
+      return false
+    }
+    guard !turns.values.contains(where: { $0.choice?.accountID == account.id }),
+      !library.jobs.contains(where: { $0.active && $0.choice.accountID == account.id }),
+      worktreeCleanupLock?.job.choice.accountID != account.id
+    else {
+      error = "このアカウントの作業が終わってから登録を解除してください。"
+      return false
+    }
+    guard !scheduler.automations.contains(where: { $0.enabled && $0.confirmedChoice?.accountID == account.id }) else {
+      error = "このアカウントを使うスケジュールを停止してから登録を解除してください。"
+      return false
+    }
+    var updated = library
+    updated.accounts.remove(at: index)
+    return saveSettings(updated)
+  }
+
   func addAccount(_ account: Account) {
     if runtime != nil { forward(.addAccount(account)); return }
     attempt {

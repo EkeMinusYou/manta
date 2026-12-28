@@ -280,7 +280,7 @@ struct SettingsView: View {
         }
       case .appearance: AppearancePane(tab: $appearanceTab)
       case .accounts:
-        AccountSettings { id in navigate(.bot(id, tab: store.conversationSettingsTab(for: id))) }
+        AccountSettings { id, tab in navigate(.bot(id, tab: tab)) }
       case .projects: ProjectSettings()
       case .cleanup: CleanupPane()
       }

@@ -79,7 +79,8 @@ struct AccountSettings: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @State private var added: Account?
-  let editMainBot: (Bot.ID) -> Void
+  @State private var removing: Account?
+  let editBot: (Bot.ID, BotSettingsTab) -> Void
 
   var body: some View {
     if let bot = store.mainBot {
@@ -94,7 +95,7 @@ struct AccountSettings: View {
             .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(2)
         }
         Spacer(minLength: 0)
-        Button("Bot の会話設定…") { editMainBot(bot.id) }
+        Button("Bot の会話設定…") { editBot(bot.id, store.conversationSettingsTab(for: bot.id)) }
           .mantaButtonStyle(.manta(.secondary)).fixedSize().disabled(store.accounts.isEmpty)
       }
       Hairline().padding(.vertical, 22)
@@ -103,7 +104,7 @@ struct AccountSettings: View {
     if !store.accounts.isEmpty {
       Hairline().padding(.top, 27).padding(.bottom, 18)
       HStack {
-        Text("このプロフィールで使用中").font(display.ui(17, .bold))
+        Text("このプロフィールに登録済み").font(display.ui(17, .bold))
           .accessibilityAddTraits(.isHeader)
         Spacer()
         if !store.bots.isEmpty {
@@ -113,18 +114,37 @@ struct AccountSettings: View {
           }.mantaButtonStyle(.manta(.link))
         }
       }.padding(.bottom, 6)
+      .alert("アカウントの登録解除", isPresented: Binding(
+        get: { removing != nil }, set: { if !$0 { removing = nil } }
+      ), presenting: removing) { account in
+        if let bot = store.botsUsing(account).first {
+          Button("「" + bot.name + "」の設定を開く") { editBot(bot.id, .basics) }
+        } else {
+          Button("登録解除", role: .destructive) { store.removeAccount(account) }
+        }
+        Button("キャンセル", role: .cancel) {}
+      } message: { account in
+        let users = store.botsUsing(account)
+        if users.isEmpty {
+          Text("「" + account.label + "」をこのプロフィールから外しますか？CLI の認証情報、設定、会話履歴は残ります。"
+            + (account.link == nil ? "既存の設定はこの画面から元に戻せません。" : "ログイン中の CLI から再登録できます。"))
+        } else {
+          Text("「" + account.label + "」は " + users.map(\.name).joined(separator: "、")
+            + " に利用を許可しています。各 Bot の「基本」で利用許可を外して保存してください。")
+        }
+      }
       let accounts = store.accounts.sorted { $0 == added && $1 != added }
       ForEach(accounts) { account in
         if account.id != accounts.first?.id { Hairline() }
         accountRow(account)
       }
-      Text("利用を許可した Bot とそのワーカーだけが、このプロフィールで使用できます。")
+      Text("登録を解除しても CLI の認証情報と会話履歴は残ります。")
         .font(display.ui(13)).foregroundStyle(Color.mantaMuted).padding(.top, 11)
     }
   }
 
   private func accountRow(_ account: Account) -> some View {
-    let users = store.bots.filter { $0.allowed.contains(account.id) }.map(\.name)
+    let users = store.botsUsing(account).map(\.name)
     let subtitle =
       users.isEmpty
       ? (account == added ? "追加済み · Bot の利用許可は未設定" : "利用を許可した Bot はありません")
@@ -146,6 +166,9 @@ struct AccountSettings: View {
       } else {
         Text("既存の設定").foregroundStyle(Color.mantaMuted)
       }
+      Button("登録解除…") { removing = account }
+        .mantaButtonStyle(.manta(.secondary)).fixedSize()
+        .accessibilityLabel(account.label + " の登録を解除")
     }.frame(minHeight: 75)
   }
 }

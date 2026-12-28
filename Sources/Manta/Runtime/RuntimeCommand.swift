@@ -24,6 +24,7 @@ enum RuntimeCommand: Codable {
   case removeSchedule(String)
   case saveBot(Bot, [Project])
   case addAccount(Account)
+  case removeAccount(Account)
   case addProject(URL)
   case removeProject(Project)
   case saveNote(String, Bool, String)
@@ -100,6 +101,7 @@ extension Store {
     case .removeSchedule(let id): scheduler.remove(id)
     case .saveBot(let updated, let projects): return saveBot(updated, adding: projects)
     case .addAccount(let account): addAccount(account)
+    case .removeAccount(let account): return removeAccount(account)
     case .addProject(let url): return addProject(url)
     case .removeProject(let project): return removeProject(project)
     case .saveNote(let value, let isSoul, let baseline):
