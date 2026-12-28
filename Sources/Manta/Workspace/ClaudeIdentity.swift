@@ -19,7 +19,7 @@ enum ClaudeIdentity {
 
     static func discover(directory: URL, executable: URL) throws -> (subject: String, label: String) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let environment = ["HOME": home.path, "PATH": Workspace.searchPath]
+        let environment = ["HOME": home.path, "USER": NSUserName(), "PATH": Workspace.searchPath]
         return try sourceIdentity(directory: directory, executable: executable, environment: environment)
     }
 

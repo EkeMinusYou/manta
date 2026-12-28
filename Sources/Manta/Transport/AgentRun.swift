@@ -53,6 +53,7 @@ final class AgentRun: @unchecked Sendable {
         case .codex:
             environment["CODEX_HOME"] = accountPath
         case .claude:
+            environment["USER"] = NSUserName()
             environment["CLAUDE_CONFIG_DIR"] = accountPath
         case .agy:
             environment["HOME"] = accountPath

@@ -10,6 +10,7 @@ final class ClaudeIdentityTests: XCTestCase {
         let source = root.appendingPathComponent("terminal")
         let destination = root.appendingPathComponent("manta")
         let executable = try fakeCLI(in: root, body: """
+        [ "$USER" = "\(NSUserName())" ] || exit 1
         config=$CLAUDE_CONFIG_DIR
         if [ "$config" = '\(source.path)' ]; then
           [ "${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}" != x ] || exit 1
@@ -25,7 +26,7 @@ final class ClaudeIdentityTests: XCTestCase {
         XCTAssertEqual(identity.subject, "\(organization)/owner@example.test")
         XCTAssertEqual(identity.label, "Owner@example.test")
 
-        var environment = ["HOME": root.path, "CLAUDE_CONFIG_DIR": destination.path,
+        var environment = ["USER": NSUserName(), "HOME": root.path, "CLAUDE_CONFIG_DIR": destination.path,
                            "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/different-store"]
         try ClaudeIdentity.configure(directory: source, executable: executable,
                                      subject: identity.subject, environment: &environment)
