@@ -283,16 +283,15 @@ struct ProfileSettingsPane: View {
             .fixedSize().disabled(controller.replacement == nil && controller.profiles.count > 1)
             .accessibilityLabel("プロフィールを削除")
         }
-        .alert("「\(profile.name)」を削除しますか？", isPresented: $deleting) {
-          Button("キャンセル", role: .cancel) {}
-          Button("削除", role: .destructive) {
-            do { try controller.deleteCurrent(id: profile.id, switchingTo: controller.replacement?.id) }
-            catch { deletionError = error.localizedDescription }
-          }
-        } message: {
+        .mantaDialog(isPresented: $deleting) {
           let after = controller.replacement.map { "「\($0.name)」に切り替わります。" }
             ?? "最後のプロフィールなので、空の「プライベート」を作成します。"
-          Text("Bot、会話、記憶、予約、専用アカウント設定をゴミ箱に移し、サービス連携を解除します。Mac の元の CLI ログインは残ります。" + after)
+          return MantaDialog(title: "プロフィールを削除しますか？", icon: "trash", subject: profile.name,
+            message: "Bot、会話、記憶、予約、専用アカウント設定をゴミ箱に移し、サービス連携を解除します。Mac の元の CLI ログインは残ります。" + after,
+            confirm: .init("削除", destructive: true) {
+              do { try controller.deleteCurrent(id: profile.id, switchingTo: controller.replacement?.id) }
+              catch { deletionError = error.localizedDescription }
+            })
         }
         if let deletionError {
           Text(deletionError).font(display.ui(13)).foregroundStyle(Color.mantaWarning)
@@ -418,13 +417,9 @@ private struct SharedNoteEditor: View {
     .padding(26).frame(width: 580, height: 470).background(Color.mantaSurface)
     .interactiveDismissDisabled(changed)
     .onAppear { focused = true }
-    .alert(
-      "未保存の変更を破棄しますか？",
-      isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-      presenting: confirming
-    ) { action in
-      Button("破棄して" + action.rawValue, role: .destructive) { perform(action) }
-      Button("編集を続ける", role: .cancel) {}
+    .mantaDialog(item: $confirming) { action in
+      MantaDialog(title: "未保存の変更を破棄しますか？", icon: "square.and.pencil", cancel: "編集を続ける",
+        confirm: .init("破棄して" + action.rawValue, destructive: true) { perform(action) })
     }
   }
 

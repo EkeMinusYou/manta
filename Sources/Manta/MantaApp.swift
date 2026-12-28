@@ -153,15 +153,12 @@ private struct ErrorAlert: ViewModifier {
   @EnvironmentObject var store: Store
   let sheet: AppSheet?
   func body(content: Content) -> some View {
-    content.alert(
-      "Manta",
-      isPresented: Binding(
-        get: { store.sheet == sheet && store.error != nil },
-        set: { if !$0 && store.sheet == sheet { store.error = nil } })
-    ) {
-      Button("閉じる") { store.error = nil }
-    } message: {
-      Text(store.error ?? "")
+    content.mantaDialog(isPresented: Binding(
+      get: { store.sheet == sheet && store.error != nil },
+      set: { if !$0 && store.sheet == sheet { store.error = nil } }
+    )) {
+      MantaDialog(title: "操作を完了できませんでした", icon: "exclamationmark.triangle",
+        message: store.error ?? "", cancel: "閉じる")
     }
   }
 }

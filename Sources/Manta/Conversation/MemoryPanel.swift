@@ -67,21 +67,15 @@ struct MemoryPanel: View {
     .mantaSheet(item: $editing) { target in
       NoteEditor(target: target, initial: target.isSoul ? store.soul : store.memory)
     }
-    .alert(
-      "この記憶を削除しますか？",
-      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-      presenting: removing
-    ) { selected in
-      Button("キャンセル", role: .cancel) {}
-      Button("削除", role: .destructive) {
-        do {
-          let updated = try MemoryChange.remove(selected.section).applied(to: selected.baseline)
-          store.saveNote(updated, isSoul: false, baseline: selected.baseline)
-        } catch { store.error = error.localizedDescription }
-        if store.error != nil { store.refreshNotes() }
-      }
-    } message: { selected in
-      Text((selected.section.itemText ?? "") + "\n\n元の会話は履歴に残ります。")
+    .mantaDialog(item: $removing) { selected in
+      MantaDialog(title: "この記憶を削除しますか？", icon: "trash", subject: selected.section.itemText,
+        message: "元の会話は履歴に残ります。", confirm: .init("削除", destructive: true) {
+          do {
+            let updated = try MemoryChange.remove(selected.section).applied(to: selected.baseline)
+            store.saveNote(updated, isSoul: false, baseline: selected.baseline)
+          } catch { store.error = error.localizedDescription }
+          if store.error != nil { store.refreshNotes() }
+        })
     }
   }
 

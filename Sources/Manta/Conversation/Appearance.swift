@@ -188,7 +188,7 @@ extension View {
 }
 
 struct MantaButtonStyle: ButtonStyle {
-  enum Role { case primary, secondary, outline, plain, link }
+  enum Role { case primary, secondary, outline, plain, link, destructive }
   @Environment(\.display) private var display
   @Environment(\.isEnabled) private var enabled
   @Environment(\.controlSize) private var size
@@ -198,7 +198,7 @@ struct MantaButtonStyle: ButtonStyle {
 
   private var foreground: Color {
     switch role {
-    case .primary: .white
+    case .primary, .destructive: .white
     case .secondary, .link: display.accent.ink
     case .outline, .plain: .mantaInk
     }
@@ -206,6 +206,7 @@ struct MantaButtonStyle: ButtonStyle {
   private var fill: Color {
     switch role {
     case .primary: display.accent.solid
+    case .destructive: .pair(0xAD3434, 0xAF3939)
     case .secondary: display.accent.tint
     case .outline: .mantaCard
     case .plain, .link: .clear

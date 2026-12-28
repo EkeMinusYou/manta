@@ -107,29 +107,20 @@ struct SettingsView: View {
       let paths = Set(projects.map(\.id) + addedProjects.map(\.id))
       draft?.projectIDs.removeAll { !paths.contains($0) }
     }
-    .alert(
-      "Bot の変更を保存しますか？",
-      isPresented: Binding(
-        get: { destination != nil },
-        set: { if !$0 { destination = nil } }
-      ), presenting: destination
-    ) { target in
-      Button("保存") {
-        if save() { go(to: target) }
-      }.disabled(!valid)
-      Button("変更を破棄", role: .destructive) {
-        reload()
-        go(to: target)
-      }
-      Button("キャンセル", role: .cancel) { destination = nil }
-    } message: { _ in
-      Text("「\(original?.name ?? "")」に未保存の変更があります。")
+    .mantaDialog(item: $destination) { target in
+      MantaDialog(title: "Bot の変更を保存しますか？", icon: "square.and.pencil",
+        message: "「\(original?.name ?? "")」に未保存の変更があります。",
+        alternative: .init("変更を破棄", destructive: true) {
+          reload()
+          go(to: target)
+        }, confirm: .init("保存", enabled: valid) {
+          if save() { go(to: target) }
+        })
     }
-    .alert("外観を既定に戻しますか？", isPresented: $resetting) {
-      Button("キャンセル", role: .cancel) {}
-      Button("既定に戻す") { store.setAppearance(DisplayPreferences()) }
-    } message: {
-      Text("テーマ、会話の表示、サイドバーの設定をリセットします。")
+    .mantaDialog(isPresented: $resetting) {
+      MantaDialog(title: "外観を既定に戻しますか？", icon: "arrow.counterclockwise",
+        message: "テーマ、会話の表示、サイドバーの設定をリセットします。",
+        confirm: .init("既定に戻す") { store.setAppearance(DisplayPreferences()) })
     }
   }
 
@@ -395,16 +386,10 @@ private struct ProjectSettings: View {
           store.error = error.localizedDescription
         }
       }
-      .alert(
-        "プロジェクトの登録を解除しますか？",
-        isPresented: Binding(
-          get: { removing != nil }, set: { if !$0 { removing = nil } }
-        ), presenting: removing
-      ) { project in
-        Button("登録解除", role: .destructive) { store.removeProject(project) }
-        Button("キャンセル", role: .cancel) {}
-      } message: { project in
-        Text("「\(project.name)」のファイルは残ります。このプロジェクトへの依頼や予約は実行できなくなります。")
+      .mantaDialog(item: $removing) { project in
+        MantaDialog(title: "プロジェクトの登録を解除しますか？", icon: "folder", subject: project.path,
+          message: "ファイルは残ります。このプロジェクトへの依頼や予約は実行できなくなります。",
+          confirm: .init("登録解除", destructive: true) { store.removeProject(project) })
       }
   }
 }

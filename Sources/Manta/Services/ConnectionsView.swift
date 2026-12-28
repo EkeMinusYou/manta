@@ -35,17 +35,14 @@ struct ConnectionsView: View {
     .mantaSheet(item: $editing) { connection in
       ConnectionEditor(value: connection).environmentObject(hub).presentationSizing(.fitted)
     }
-    .alert("接続を解除しますか？", isPresented: Binding(
-      get: { removal != nil }, set: { if !$0 { removal = nil } }
-    ), presenting: removal) { item in
-      Button("解除", role: .destructive) {
-        do { try hub.disconnect(item) } catch { hub.error = error.localizedDescription }
-      }
-      Button("キャンセル", role: .cancel) {}
-    } message: { connection in
-      Text(connection.gitHubAccount != nil
-           ? "この Mac から接続と保存した認証情報を削除します。GitHub 側の承認とインストールは残ります。"
-           : "この Mac の連携設定と追跡を削除します。送信済みのチャットと外部サービスのデータは残ります。")
+    .mantaDialog(item: $removal) { item in
+      MantaDialog(title: "接続を解除しますか？", icon: "link", subject: item.name,
+        message: item.gitHubAccount != nil
+          ? "この Mac から接続と保存した認証情報を削除します。GitHub 側の承認とインストールは残ります。"
+          : "この Mac の連携設定と追跡を削除します。送信済みのチャットと外部サービスのデータは残ります。",
+        confirm: .init("解除", destructive: true) {
+          do { try hub.disconnect(item) } catch { hub.error = error.localizedDescription }
+        })
     }
   }
 

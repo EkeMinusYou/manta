@@ -128,14 +128,13 @@ struct AutomationEditor: View {
           creatingBot = false
         }.presentationSizing(.fitted)
       }
-      .alert("「\(value.name)」を削除しますか？", isPresented: $deleting) {
-        Button("削除", role: .destructive) {
-          scheduler.remove(value.id)
-          if scheduler.error == nil { dismiss() }
-        }
-        Button("キャンセル", role: .cancel) {}
-      } message: {
-        Text("今後の予約を削除します。実行履歴と実行中の作業は残ります。")
+      .mantaDialog(isPresented: $deleting) {
+        MantaDialog(title: "予約を削除しますか？", icon: "calendar", subject: value.name,
+          message: "今後の予約を削除します。実行履歴と実行中の作業は残ります。",
+          confirm: .init("削除", destructive: true) {
+            scheduler.remove(value.id)
+            if scheduler.error == nil { dismiss() }
+          })
       }
   }
 

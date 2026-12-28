@@ -101,22 +101,18 @@ struct CleanupPane: View {
     .onChange(of: store.worktreeCleanupActivity) { previous, current in
       if previous != nil && current == nil { checkedDays = policy.retentionDays }
     }
-    .alert(item: $confirmation) { choice in
+    .mantaDialog(item: $confirmation) { choice in
       switch choice {
       case .enable:
-        return Alert(
-          title: Text("自動整理を有効にしますか？"),
-          message: Text("完了から \(policy.retentionDays) 日を過ぎた、すべての Bot の作業領域が対象です。まもなく初回の整理が始まります。変更のない worktree と削除可能な専用ブランチを削除します。"),
-          primaryButton: .default(Text("有効にする")) { setEnabled(true) },
-          secondaryButton: .cancel(Text("キャンセル")))
+        return MantaDialog(title: "自動整理を有効にしますか？", icon: "clock",
+          message: "完了から \(policy.retentionDays) 日を過ぎた、すべての Bot の作業領域が対象です。まもなく初回の整理が始まります。変更のない worktree と削除可能な専用ブランチを削除します。",
+          confirm: .init("有効にする") { setEnabled(true) })
       case .clean(let ids):
-        return Alert(
-          title: Text("\(ids.count) 件の作業領域を整理しますか？"),
-          message: Text("候補の状態を確認し直し、変更のない worktree と削除可能な専用ブランチを削除します。追加指示は新しい作業領域で始まります。"),
-          primaryButton: .destructive(Text("整理する")) {
+        return MantaDialog(title: "\(ids.count) 件の作業領域を整理しますか？", icon: "trash",
+          message: "候補の状態を確認し直し、変更のない worktree と削除可能な専用ブランチを削除します。追加指示は新しい作業領域で始まります。",
+          confirm: .init("整理する", destructive: true) {
             Task { await store.cleanWorktrees(confirmedIDs: ids) }
-          },
-          secondaryButton: .cancel(Text("キャンセル")))
+          })
       }
     }
   }

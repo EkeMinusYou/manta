@@ -70,10 +70,11 @@ private struct DelegatedBotRow: View {
         Button { stopping = true } label: { Image(systemName: "stop.circle") }
           .mantaButtonStyle(PanelButton()).foregroundStyle(Color.mantaMuted)
           .help("\(entry.name) の依頼を中断").accessibilityLabel("\(entry.name) の依頼を中断")
-          .alert("\(entry.name) の依頼を中断しますか？", isPresented: $stopping) {
-            Button("キャンセル", role: .cancel) {}
-            Button("中断", role: .destructive) { store.stopDelegation(entry, in: workID) }
-          } message: { Text("この依頼で担当中のワーカーも停止します。") }
+          .mantaDialog(isPresented: $stopping) {
+            MantaDialog(title: "依頼を中断しますか？", icon: "stop.circle", subject: entry.name,
+              message: "この依頼で担当中のワーカーも停止します。",
+              confirm: .init("中断", destructive: true) { store.stopDelegation(entry, in: workID) })
+          }
       }
     }.task(id: entry.requestID) {
       guard let id = entry.requestID, let message = try? store.history(entry.botID).message(id) else { return }
