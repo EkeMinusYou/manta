@@ -11,7 +11,7 @@ struct OutgoingChat: Codable {
 
 extension Store {
   func send(interrupt: Bool = false, queue: Bool = false) {
-    var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    var text = ChatLineMarker.outgoingText(draft)
     guard !text.isEmpty || !draftImages.isEmpty, let bot else { return }
     let fields = text.split(maxSplits: 1, whereSeparator: \.isWhitespace)
     let name = fields.first.map(String.init) ?? ""
@@ -22,7 +22,7 @@ extension Store {
       return
     }
     if runtime != nil {
-      let message = OutgoingChat(text: draft, images: draftImages, reply: reply, choice: bot.main)
+      let message = OutgoingChat(text: text, images: draftImages, reply: reply, choice: bot.main)
       if forward(.send(message, interrupt, queue)) {
         draft = ""
         draftImages = []

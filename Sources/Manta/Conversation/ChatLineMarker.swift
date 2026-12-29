@@ -67,6 +67,43 @@ struct ChatLineMarker {
     return runs
   }
 
+  static func outgoingText(_ text: String) -> String {
+    var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let last = result.last, ">-*.".contains(last), text.last?.isWhitespace == true else { return result }
+    let source = text as NSString
+    var end = source.length
+    for marker in parse(text).reversed() {
+      let body = NSRange(location: NSMaxRange(marker.prefix), length: end - NSMaxRange(marker.prefix))
+      guard source.substring(with: body).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { break }
+      end = marker.line.location
+    }
+    if end != source.length {
+      result = source.substring(to: end).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return result
+  }
+
+  // Include the following number changes in the same undoable edit as the newline.
+  func renumberedSuffix(in source: NSString, following: ArraySlice<Self>, from caret: Int)
+    -> (range: NSRange, text: String)?
+  {
+    guard var expected = number else { return nil }
+    var next = NSMaxRange(source.lineRange(for: line))
+    var start = caret
+    var replacement = ""
+    for item in following {
+      guard item.line.location == next, item.number == expected + 1,
+        item.prefix.location - item.line.location == prefix.location - line.location else { break }
+      expected += 1
+      replacement += source.substring(with: NSRange(location: start, length: item.prefix.location - start))
+      replacement += String(expected + 1)
+      start = NSMaxRange(item.prefix) - 2
+      next = NSMaxRange(source.lineRange(for: item.line))
+    }
+    guard start > caret else { return nil }
+    return (NSRange(location: caret, length: start - caret), replacement)
+  }
+
   func newline(in source: NSString, at caret: Int) -> (range: NSRange, text: String)? {
     guard caret >= NSMaxRange(prefix), caret <= NSMaxRange(line) else { return nil }
     let body = NSRange(location: NSMaxRange(prefix), length: NSMaxRange(line) - NSMaxRange(prefix))

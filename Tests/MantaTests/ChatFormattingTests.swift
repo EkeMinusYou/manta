@@ -120,3 +120,53 @@ struct ChatFormattingTests {
     }
   }
 }
+
+extension ChatFormattingTests {
+  @Test func convertingListsReplacesPrefixesAndTogglesPartialSelections() {
+    let input = editor("3. 前半\n4. 後半")
+    input.setSelectedRange(NSRange(location: 0, length: input.string.utf16.count))
+    #expect(input.applyShortcut("8", modifiers: [.command, .shift]))
+    #expect(input.string == "- 前半\n- 後半")
+    #expect(input.applyShortcut("9", modifiers: [.command, .shift]))
+    #expect(input.string == "> 前半\n> 後半")
+    #expect(input.applyShortcut("9", modifiers: [.command, .shift]))
+    #expect(input.string == "前半\n後半")
+  }
+
+  @Test func splittingNumberedLinesRenumbersOnlyFollowingSequentialItems() {
+    let input = editor("8. 前半後半\n9. 続き🍣\n10. 末尾\n20. 別の番号")
+    input.setSelectedRange(NSRange(location: 5, length: 0))
+    input.insertChatNewline()
+    #expect(input.string == "8. 前半\n9. 後半\n10. 続き🍣\n11. 末尾\n20. 別の番号")
+    #expect(input.selectedRange() == NSRange(location: 9, length: 0))
+  }
+
+  @Test func sendingOmitsUnfinishedTrailingMarkersButKeepsLiteralCode() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(home: root, executable: { _ in nil })
+    let id = store.selected
+    store.turns[id] = Turn(botID: id, jobID: nil, scheduled: nil)
+    for text in ["> 引用\n> ", "- 項目\n- ", "1. 先頭\n2. "] {
+      store.draft = text
+      store.send(queue: true)
+      #expect(store.outbox[id]?.last?.text == String(text.prefix { !$0.isNewline }))
+    }
+    store.draft = "> "
+    store.send(queue: true)
+    #expect(store.outbox[id]?.count == 3)
+    store.draft = "~~~\n> \n~~~"
+    store.send(queue: true)
+    #expect(store.outbox[id]?.last?.text == "~~~\n> \n~~~")
+  }
+
+  @Test func pastedCRLFAndEmptyLinesSurviveStyleChanges() {
+    let original = "先頭\r\n\r\n末尾🍣\r\n次"
+    let input = editor(original)
+    input.setSelectedRange(NSRange(location: 0, length: (original as NSString).range(of: "次").location))
+    #expect(input.applyShortcut("9", modifiers: [.command, .shift]))
+    #expect(input.string == "> 先頭\r\n> \r\n> 末尾🍣\r\n次")
+    #expect(input.applyShortcut("9", modifiers: [.command, .shift]))
+    #expect(input.string == original)
+  }
+}

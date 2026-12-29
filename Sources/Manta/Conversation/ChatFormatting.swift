@@ -94,17 +94,7 @@ extension ConversationTextView {
       left = (range.location > 0 && source.character(at: range.location - 1) != 10 ? "\n" : "") + "```\n"
       right = "\n```" + (NSMaxRange(range) < source.length && source.character(at: NSMaxRange(range)) != 10 ? "\n" : "")
     case ([.command, .shift], "7"), ([.command, .shift], "8"), ([.command, .shift], "9"):
-      let lines = source.lineRange(for: range)
-      let original = source.substring(with: lines)
-      let suffix = original.hasSuffix("\n") ? "\n" : ""
-      let content = String(original.dropLast(suffix.count)).components(separatedBy: "\n")
-      let prefixes = content.indices.map { key == "7" ? "\($0 + 1). " : key == "8" ? "- " : "> " }
-      let remove = content.indices.allSatisfy { content[$0].hasPrefix(prefixes[$0]) }
-      let replacement = content.indices.map { index in
-        remove ? String(content[index].dropFirst(prefixes[index].count)) : prefixes[index] + content[index]
-      }.joined(separator: "\n")
-      insertText(replacement + suffix, replacementRange: lines)
-      setSelectedRange(NSRange(location: lines.location, length: replacement.utf16.count))
+      toggleLineStyle(key, selection: range, in: source)
       return true
     default: return false
     }
@@ -122,5 +112,40 @@ extension ConversationTextView {
       setSelectedRange(left == "[" ? NSRange(location: NSMaxRange(body) + 2, length: 8) : body)
     }
     return true
+  }
+
+  private func toggleLineStyle(_ key: String, selection: NSRange, in source: NSString) {
+    let lines = source.lineRange(for: selection)
+    let markers = Dictionary(uniqueKeysWithValues: ChatLineMarker.parse(source as String).map { ($0.line.location, $0) })
+    var edits: [(range: NSRange, prefix: String)] = []
+    var remove = true
+    var offset = lines.location
+    var bodyEnd = offset
+    while offset < NSMaxRange(lines) {
+      let marker = markers[offset]
+      let prefix: String
+      switch key {
+      case "7":
+        prefix = "\(edits.count + 1). "
+        remove = remove && marker?.number != nil
+      case "8":
+        prefix = "- "
+        remove = remove && marker?.quote == false && marker?.number == nil
+      default:
+        prefix = "> "
+        remove = remove && marker?.quote == true
+      }
+      let range = marker?.prefix ?? NSRange(location: offset, length: 0)
+      edits.append((NSRange(location: range.location - lines.location, length: range.length), prefix))
+      let start = NSRange(location: offset, length: 0)
+      source.getLineStart(nil, end: &offset, contentsEnd: &bodyEnd, for: start)
+    }
+    let body = NSRange(location: lines.location, length: bodyEnd - lines.location)
+    let replacement = NSMutableString(string: source.substring(with: body))
+    for edit in edits.reversed() {
+      replacement.replaceCharacters(in: edit.range, with: remove ? "" : edit.prefix)
+    }
+    insertText(replacement as String, replacementRange: body)
+    setSelectedRange(NSRange(location: body.location, length: replacement.length))
   }
 }

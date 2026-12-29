@@ -212,13 +212,22 @@ final class ConversationTextView: ChatTextView {
 
   func insertChatNewline() {
     let selection = selectedRange()
-    if !hasMarkedText(), selectedRanges.count == 1, selection.length == 0,
-      let marker = ChatLineMarker.parse(string).last(where: { $0.line.location <= selection.location }),
-      let edit = marker.newline(in: string as NSString, at: selection.location)
-    {
-      insertText(edit.text, replacementRange: edit.range)
-    } else {
+    let markers = ChatLineMarker.parse(string)
+    let source = string as NSString
+    guard !hasMarkedText(), selectedRanges.count == 1, selection.length == 0,
+      let index = markers.lastIndex(where: { $0.line.location <= selection.location }),
+      let edit = markers[index].newline(in: source, at: selection.location)
+    else {
       insertNewline(nil)
+      return
+    }
+    if !edit.text.isEmpty, let suffix = markers[index].renumberedSuffix(
+      in: source, following: markers[(index + 1)...], from: selection.location)
+    {
+      insertText(edit.text + suffix.text, replacementRange: suffix.range)
+      setSelectedRange(NSRange(location: selection.location + edit.text.utf16.count, length: 0))
+    } else {
+      insertText(edit.text, replacementRange: edit.range)
     }
   }
 

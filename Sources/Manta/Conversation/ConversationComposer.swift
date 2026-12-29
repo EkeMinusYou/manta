@@ -49,11 +49,11 @@ struct ConversationComposer: View {
     let isMainChat = store.page.personal && bot.id == store.mainBotID
     let hint = "\(bot.name)にメッセージ"
     let compact = layout.compactHeight
-    let empty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let empty = ChatLineMarker.outgoingText(store.draft).isEmpty
       && store.draftImages.isEmpty
     let send: (Bool) -> Void = { queue in
       guard store.selected == bot.id,
-        !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.draftImages.isEmpty
+        !ChatLineMarker.outgoingText(store.draft).isEmpty || !store.draftImages.isEmpty
       else { return }
       if isMainChat && account == nil && !store.draft.hasPrefix("/") { store.openConversationSettings() }
       else { store.send(queue: queue) }
