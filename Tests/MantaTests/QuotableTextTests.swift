@@ -88,7 +88,7 @@ struct QuotableTextTests {
   @Test func inlineCodeHasItsOwnInkWithoutChangingTheQuotedText() throws {
     let original = "**原文** [例](https://example.com) `path/to/値`、`🍣`"
     let sent = QuotableText.attributedText(original, style: .sent, display: DisplayPreferences())
-    #expect(sent.string == "**原文** [例](https://example.com) path/to/値、🍣")
+    #expect(sent.string == "原文 例 path/to/値、🍣")
     let response = QuotableText.attributedText(
       original, style: .body, display: DisplayPreferences())
     #expect(response.string == "原文 例 path/to/値、🍣")

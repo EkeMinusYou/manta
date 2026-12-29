@@ -53,6 +53,7 @@ struct ConversationInput: NSViewRepresentable {
       input.font = NSFont(name: family, size: size)
         ?? NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size)
         ?? .systemFont(ofSize: size)
+      input.baseFont = input.font
       input.textColor = NSColor(display.textColor)
       input.insertionPointColor = NSColor(display.textColor)
     }
@@ -90,7 +91,7 @@ struct ConversationInput: NSViewRepresentable {
   {
     guard let width = proposal.width, width.isFinite,
       let input = scroll.documentView as? ConversationTextView,
-      let font = input.font, let manager = input.layoutManager, let container = input.textContainer
+      let font = input.baseFont ?? input.font, let manager = input.layoutManager, let container = input.textContainer
     else { return nil }
     guard width > 0 else { return .zero }
     if container.size.width != width { container.size.width = width }
@@ -167,8 +168,10 @@ final class ConversationTextView: ChatTextView {
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if window?.firstResponder === self, event.modifierFlags.contains(.command), handleReturn(event) {
-      return true
+    if window?.firstResponder === self, event.modifierFlags.contains(.command), !hasMarkedText() {
+      if handleReturn(event) { return true }
+      if let key = event.characters(byApplyingModifiers: [])?.lowercased(),
+        applyShortcut(key, modifiers: event.modifierFlags) { return true }
     }
     return super.performKeyEquivalent(with: event)
   }
@@ -187,8 +190,11 @@ final class ConversationTextView: ChatTextView {
     return true
   }
 
+  var baseFont: NSFont?
+
   func refreshMarkers() {
-    formatLines(enabled: true, color: textColor ?? .labelColor)
+    if baseFont == nil { baseFont = font }
+    formatLines(enabled: true, color: insertionPointColor, inputFont: baseFont)
   }
 
   func insertChatNewline() {

@@ -81,17 +81,17 @@ struct QuotableText: NSViewRepresentable {
       default: display.lineSpacing
       }
     let ink = NSColor(style == .title ? .mantaInk : display.textColor)
-    if style == .code || (style == .sent && !text.contains("`")) {
-      return NSAttributedString(
-        string: text,
-        attributes: [
-          .font: style == .code ? mono : regular, .paragraphStyle: paragraph, .foregroundColor: ink,
-        ])
+    if style == .code || style == .sent {
+      let result = NSMutableAttributedString(string: text, attributes: [
+        .font: style == .code ? mono : regular, .paragraphStyle: paragraph, .foregroundColor: ink,
+      ])
+      if style == .sent {
+        ChatFormatting.apply(to: result, font: regular, color: ink, mono: mono, editing: false)
+      }
+      return result
     }
     let parsed: AttributedString
-    if style == .sent {
-      parsed = literalTextWithInlineCode(text)
-    } else if style == .body || style == .heading {
+    if style == .body || style == .heading {
       parsed =
         (try? AttributedString(
           markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -181,28 +181,6 @@ struct QuotableText: NSViewRepresentable {
     }
   }
 
-  private static let inlineCode = try? NSRegularExpression(
-    pattern: #"(?<![\\`])`([^`\r\n]+)`(?!`)"#)
-
-  private static func literalTextWithInlineCode(_ text: String) -> AttributedString {
-    let original = text as NSString
-    var result = AttributedString()
-    var start = 0
-    inlineCode?.enumerateMatches(in: text, range: NSRange(location: 0, length: original.length)) {
-      match, _, _ in
-      guard let match else { return }
-      result.append(
-        AttributedString(
-          original.substring(with: NSRange(location: start, length: match.range.location - start))))
-      var code = AttributedString(original.substring(with: match.range(at: 1)))
-      code.inlinePresentationIntent = .code
-      result.append(code)
-      start = NSMaxRange(match.range)
-    }
-    result.append(AttributedString(original.substring(from: start)))
-    return result
-  }
-
   private static func customFont(
     _ name: String, size: CGFloat, traits: NSFontTraitMask = []
   ) -> NSFont? {
@@ -226,7 +204,7 @@ struct QuotableText: NSViewRepresentable {
   }
 }
 
-private final class InlineCodeLayoutManager: NSLayoutManager {
+final class InlineCodeLayoutManager: NSLayoutManager {
   static let background = NSColor(Color.pair(0xEEF1F2, 0x282E30))
 
   override func fillBackgroundRectArray(

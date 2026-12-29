@@ -160,7 +160,7 @@ extension Preview {
     try screen("today", .dashboard)
     try render(ContentView(), store, "desk-monitor", 1920, 1080, dark: true)
     try screen("chat", .chat)
-    if names.isEmpty || names.contains(where: { $0.hasPrefix("desk-markers") }) {
+    if names.isEmpty || names.contains(where: { $0.hasPrefix("desk-markers") || $0.hasPrefix("desk-format") }) {
       let previous = store.draft
       store.draft = "> 金曜の変更点を教えてください。\n- ログイン画面を確認\n- 変更点をまとめる"
       try screen("markers", .chat)
@@ -168,6 +168,12 @@ extension Preview {
         text: "> 金曜の変更点を教えてください。動作確認の結果も一緒にお願いします。\n- ログイン画面を確認\n- 変更点をまとめる",
         style: .sent, onQuote: nil)
       try render(sent.padding(16).background(Color.mantaSurface), store, "desk-markers-sent", 340, 144)
+      store.draft = "1. *重要* な変更と _補足_\n2. ~修正前~ から **修正後** へ\n> `git status` で確認"
+      try screen("format", .chat)
+      try render(QuotableText(text: store.draft, style: .sent, onQuote: nil)
+        .padding(16).background(Color.mantaSurface), store, "desk-format-sent", 410, 128)
+      store.draft = "```swift\nlet title = \"**原文**\"\n```"
+      try screen("format-code", .chat)
       store.draft = previous
     }
     for percent in [80, 110, 140] {
