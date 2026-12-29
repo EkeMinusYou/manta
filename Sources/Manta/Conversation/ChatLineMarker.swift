@@ -52,6 +52,21 @@ struct ChatLineMarker {
     return result
   }
 
+  // Keep per-line prefixes for editing, but paint adjacent quotes as one continuous bar.
+  static func drawingRuns(_ lines: [Self], in source: NSString) -> [(marker: Self, range: NSRange)] {
+    var runs: [(marker: Self, range: NSRange)] = []
+    var nextQuote: Int?
+    for marker in lines where marker.number == nil {
+      if marker.quote, marker.line.location == nextQuote, let last = runs.indices.last {
+        runs[last].range = NSUnionRange(runs[last].range, marker.line)
+      } else {
+        runs.append((marker, marker.line))
+      }
+      nextQuote = marker.quote ? NSMaxRange(source.lineRange(for: marker.line)) : nil
+    }
+    return runs
+  }
+
   func newline(in source: NSString, at caret: Int) -> (range: NSRange, text: String)? {
     guard caret >= NSMaxRange(prefix), caret <= NSMaxRange(line) else { return nil }
     let body = NSRange(location: NSMaxRange(prefix), length: NSMaxRange(line) - NSMaxRange(prefix))
@@ -70,16 +85,17 @@ struct ChatLineMarker {
 
 // Keep Markdown in the backing string so copying, selection and undo use the original offsets.
 class ChatTextView: NSTextView {
-  private var markers: [ChatLineMarker] = []
+  private var runs: [(marker: ChatLineMarker, range: NSRange)] = []
   private var markerColor = NSColor.labelColor
 
   func formatLines(enabled: Bool, color: NSColor, inputFont: NSFont? = nil) {
     guard !hasMarkedText(), let storage = textStorage, let manager = layoutManager else { return }
-    let previous = !markers.isEmpty
+    let previous = !runs.isEmpty
     var blocks = [NSRange]()
-    markers = enabled ? ChatLineMarker.parse(storage.string, codeLine: { blocks.append($0) }).filter {
+    let markers = enabled ? ChatLineMarker.parse(storage.string, codeLine: { blocks.append($0) }).filter {
       isEditable || storage.attribute(.backgroundColor, at: $0.prefix.location, effectiveRange: nil) == nil
     } : []
+    runs = ChatLineMarker.drawingRuns(markers, in: storage.string as NSString)
     markerColor = color
     guard previous || !markers.isEmpty || inputFont != nil else { return }
     let all = NSRange(location: 0, length: storage.length)
@@ -112,19 +128,19 @@ class ChatTextView: NSTextView {
 
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
-    guard !markers.isEmpty, let manager = layoutManager, let container = textContainer else { return }
+    guard !runs.isEmpty, let manager = layoutManager, let container = textContainer else { return }
     let origin = textContainerOrigin
     let visible = manager.glyphRange(forBoundingRect: dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
     guard visible.length > 0 else { return }
     let characters = manager.characterRange(forGlyphRange: visible, actualGlyphRange: nil)
-    for marker in markers where marker.number == nil && NSIntersectionRange(characters, marker.line).length > 0 {
-      guard NSMaxRange(marker.line) <= (textStorage?.length ?? 0) else { continue }
+    for (marker, range) in runs where NSIntersectionRange(characters, range).length > 0 {
+      guard NSMaxRange(range) <= (textStorage?.length ?? 0) else { continue }
       let glyph = manager.glyphIndexForCharacter(at: marker.prefix.location)
       let fragment = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
       guard !fragment.isEmpty else { continue }
       let x = origin.x + fragment.minX + manager.location(forGlyphAt: glyph).x + 3
       if marker.quote {
-        let glyphs = manager.glyphRange(forCharacterRange: marker.line, actualCharacterRange: nil)
+        let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
         markerColor.withAlphaComponent(0.55).setFill()
         NSBezierPath(roundedRect: NSRect(x: x - 1.5, y: origin.y + rect.minY + 1,

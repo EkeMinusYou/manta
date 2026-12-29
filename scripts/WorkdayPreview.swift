@@ -162,12 +162,12 @@ extension Preview {
     try screen("chat", .chat)
     if names.isEmpty || names.contains(where: { $0.hasPrefix("desk-markers") || $0.hasPrefix("desk-format") }) {
       let previous = store.draft
-      store.draft = "> 金曜の変更点を教えてください。\n- ログイン画面を確認\n- 変更点をまとめる"
+      store.draft = "> 金曜の変更点を教えてください。\n> 動作確認の結果もお願いします。\n- ログイン画面を確認\n- 変更点をまとめる"
       try screen("markers", .chat)
       let sent = QuotableText(
-        text: "> 金曜の変更点を教えてください。動作確認の結果も一緒にお願いします。\n- ログイン画面を確認\n- 変更点をまとめる",
+        text: "> 金曜の変更点を教えてください。動作確認の結果も一緒にお願いします。\n> 確認したら返信してください。\n- ログイン画面を確認\n> 別の引用です。",
         style: .sent, onQuote: nil)
-      try render(sent.padding(16).background(Color.mantaSurface), store, "desk-markers-sent", 340, 144)
+      try render(sent.padding(16).background(Color.mantaSurface), store, "desk-markers-sent", 340, 192)
       store.draft = "1. *重要* な変更と _補足_\n2. ~修正前~ から **修正後** へ\n> `git status` で確認"
       try screen("format", .chat)
       try render(QuotableText(text: store.draft, style: .sent, onQuote: nil)

@@ -81,3 +81,49 @@ extension ConversationInputTests {
     }
   }
 }
+
+extension ConversationInputTests {
+  @Test func consecutiveQuotesShareOneBarOnlyAcrossAdjacentLines() {
+    for newline in ["\n", "\r\n"] {
+      let text = ["> 一行目🍏", "> 二行目", "> ", "> 続き", "", "> 別の引用", "- 項目", "> 最後"]
+        .joined(separator: newline)
+      let runs = ChatLineMarker.drawingRuns(ChatLineMarker.parse(text), in: text as NSString)
+      let spans = runs.map { (text as NSString).substring(with: $0.range) }
+      #expect(spans == [["> 一行目🍏", "> 二行目", "> ", "> 続き"].joined(separator: newline),
+                        "> 別の引用", "- 項目", "> 最後"])
+    }
+  }
+
+  @MainActor @Test func backspaceRemovesWholeMarkerWithoutDeletingBodyOrPreviousLine() {
+    for prefix in ["> ", ">　", "- ", "* ", "10. "] {
+      let input = ConversationTextView(usingTextLayoutManager: false)
+      input.isRichText = false
+      input.font = .systemFont(ofSize: 16)
+      let previous = "> 一行目🍏\n"
+      for body in ["", "本文"] {
+        input.string = previous + prefix + body
+        input.refreshMarkers()
+        input.setSelectedRange(NSRange(location: (previous + prefix).utf16.count, length: 0))
+        input.deleteBackward(nil)
+        input.refreshMarkers()
+        #expect(input.string == previous + body)
+        #expect(input.selectedRange() == NSRange(location: previous.utf16.count, length: 0))
+      }
+    }
+  }
+
+  @MainActor @Test func backspaceKeepsNormalDeletionInsideBodyAndCode() {
+    let input = ConversationTextView(usingTextLayoutManager: false)
+    input.isRichText = false
+    for (text, expected) in [("> 本文", "> 本"), ("~~~\n> ", "~~~\n>"), ("値 > ", "値 >")] {
+      input.string = text
+      input.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+      input.deleteBackward(nil)
+      #expect(input.string == expected)
+    }
+    input.string = "> 本文"
+    input.setSelectedRange(NSRange(location: 2, length: 2))
+    input.deleteBackward(nil)
+    #expect(input.string == "> ")
+  }
+}

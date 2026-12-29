@@ -197,6 +197,19 @@ final class ConversationTextView: ChatTextView {
     formatLines(enabled: true, color: insertionPointColor, inputFont: baseFont)
   }
 
+  override func deleteBackward(_ sender: Any?) {
+    let selection = selectedRange()
+    if !hasMarkedText(), selectedRanges.count == 1, selection.length == 0, selection.location > 0,
+      let marker = ChatLineMarker.parse(string).first(where: {
+        NSLocationInRange(selection.location - 1, $0.prefix)
+      })
+    {
+      insertText("", replacementRange: marker.prefix)
+      return
+    }
+    super.deleteBackward(sender)
+  }
+
   func insertChatNewline() {
     let selection = selectedRange()
     if !hasMarkedText(), selectedRanges.count == 1, selection.length == 0,
