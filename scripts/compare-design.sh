@@ -128,6 +128,7 @@ quote|ne3a372311aaa4bbbbb57b57d35d6afde|引用して返信
 settings|n2971ba6caf2d49238493b8e15164c2a5|Bot の設定
 settings-agents|n43d60486963449b6b9840e7ae55c016a|会話とワーカー
 settings-projects|n2436a27d818c410eb266669d41ca2fb2|担当するフォルダ
+settings-memory|n5867dd4205d44288b2a571687b47dea3|記憶の設定
 cleanup|n3b2fd8842e554ad391a1c0078c43846a|作業領域の整理
 accounts|n3c64c34c0215406f9ed8938e568b5283|アカウント
 projects|n21e538f18dd34ec48236c4ff77a94a15|プロジェクト

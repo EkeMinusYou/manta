@@ -101,7 +101,7 @@ private struct ChatMemoryButton: View {
     .mantaButtonStyle(PanelButton(selected: showingMemory))
     .help("\(bot.name) の人格と記憶")
     .mantaPopover(isPresented: $showingMemory, arrowEdge: .bottom) {
-      MemoryPanel(bot: bot).frame(width: 360, height: 430).background(Color.mantaInspector)
+      MemoryPanel().frame(width: 360, height: 430).background(Color.mantaInspector)
     }
     .onChange(of: store.historyJump) {
       if showingMemory && store.historyJump != nil {

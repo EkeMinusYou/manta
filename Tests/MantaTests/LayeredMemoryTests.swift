@@ -110,12 +110,28 @@ struct LayeredMemoryTests {
         }
     }
 
+    @Test func oldUnreviewedInferenceDefaultsOnAndExplicitOptOutSurvives() throws {
+        try fixture { h in
+            let initial = try h.memorySnapshot()
+            var old = initial.ledger
+            old.infer = false
+            let data = try JSONEncoder().encode(old)
+            _ = try h.query("UPDATE memory_state SET payload = ? WHERE slot = 'current'",
+                            [.text(String(decoding: data, as: UTF8.self))]) { _ in }
+            #expect(try h.inferenceEnabled())
+            let upgraded = try h.memorySnapshot()
+            #expect(upgraded.ledger.infer)
+            try h.adjustMemory(.infer(false), expecting: upgraded.ledger.generation)
+            let reopened = try History(folder: h.folder)
+            #expect(try !reopened.inferenceEnabled())
+            #expect(try !reopened.memorySnapshot().ledger.infer)
+        }
+    }
+
     @Test func patternsRequireSeparateDecisionsAndCanBeRejected() throws {
         try fixture { h in
             let day = try History.memoryDate("2026-11-01")
-            let off = try context(h, day)
-            #expect(!off.snapshot.ledger.infer)
-            try h.adjustMemory(.infer(true), expecting: off.generation)
+            #expect(try context(h, day).snapshot.ledger.infer)
             for i in 0..<3 {
                 let date = day + Double(i) * 86400
                 let m = Message(date: date, role: "user", text: "依頼\(i)")

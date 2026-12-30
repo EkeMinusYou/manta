@@ -41,7 +41,11 @@ struct Bot: Identifiable, Codable, Equatable {
   var allowed: [String]
   var main: Choice
   var worker: Choice
-  var upkeepDays: Int
+  private var savedUpkeepDays: Int?
+  var upkeepDays: Int {
+    get { savedUpkeepDays ?? 1 }
+    set { savedUpkeepDays = newValue }
+  }
   var role: String?
   var workerChoice: Choice { worker.accountID.isEmpty ? main : worker }
   private var assignedProjects: [String]?
@@ -60,7 +64,7 @@ struct Bot: Identifiable, Codable, Equatable {
     self.allowed = allowed
     self.main = main
     self.worker = worker
-    self.upkeepDays = upkeepDays
+    savedUpkeepDays = upkeepDays
     assignedProjects = projectIDs
   }
 
@@ -69,7 +73,8 @@ struct Bot: Identifiable, Codable, Equatable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, name, allowed, main, worker, upkeepDays, role
+    case id, name, allowed, main, worker, role
+    case savedUpkeepDays = "upkeepDays"
     case assignedProjects = "projectIDs"
   }
 }

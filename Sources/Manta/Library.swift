@@ -15,6 +15,7 @@ struct Library: Codable {
   var projects: [Project] = []
   var jobs: [Job] = []
   var upkeep: [String: String] = [:]
+  var dailyUpkeepDefault: Bool? = true
   var memoryGenerations: [String: Int]?
   var sessions: [String: String] = [:]
   var chatChoice: Choice?
@@ -87,7 +88,7 @@ struct Library: Codable {
       let file = dir.appendingPathComponent("bot.json")
       guard FileManager.default.fileExists(atPath: file.path) else { continue }
       let legacy = try JSONDecoder().decode(LegacyBot.self, from: Data(contentsOf: file))
-      var bot = Bot(id: dir.lastPathComponent, name: legacy.name, upkeepDays: 0)
+      var bot = Bot(id: dir.lastPathComponent, name: legacy.name)
       if let provider = legacy.agent, let name = legacy.account,
         let account = library.accounts.first(where: { $0.id == provider + "/" + name })
       {

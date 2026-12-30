@@ -1,5 +1,11 @@
 # 検証状況
 
+## 0.8.38 の Bot ごとの記憶設定
+
+- `swift test --no-parallel --jobs 4` で58スイート348件が通った。新しい Bot の初期設定、以前の初期値の移行、手動で無効にした設定の維持を確認した。
+- `./scripts/check-runtime.sh` では架空の別 Bot の定期整理と好みの推測を無効にし、チャット中の Bot の設定と混ざらずに Runtime 更新後も残ることを確認した。
+- `./scripts/preview.sh settings-memory settings-compact-memory settings-compact-bot settings-compact-roles memory memory-compact` で広幅と狭幅の設定および記憶パネルを確認した。
+
 ## 0.8.37 の記憶と出典
 
 - `swift test --no-parallel --jobs 4` で58スイート345件が通った。並列実行で作業ツリーの定期整理が一度タイムアウトした。タイムアウト設定は変更せず、該当テストの単独実行と全体の直列実行で確認した。

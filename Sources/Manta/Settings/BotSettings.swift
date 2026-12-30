@@ -6,6 +6,7 @@ struct BotSettings: View {
   @EnvironmentObject private var store: Store
   @Binding var configuration: Bot
   @Binding var addedProjects: [Project]
+  @Binding var inference: Bool?
   let tab: BotSettingsTab
   @State private var importing = false
 
@@ -15,6 +16,7 @@ struct BotSettings: View {
       case .basics: basics
       case .agents: agents
       case .projects: projects
+      case .memory: memory
       }
     }
     .fileImporter(
@@ -33,6 +35,33 @@ struct BotSettings: View {
       } catch {
         store.error = error.localizedDescription
       }
+    }
+  }
+
+  private var upkeepOptions: [(Int, String)] {
+    var options = [(1, "毎日"), (7, "毎週"), (0, "無効")]
+    let days = configuration.upkeepDays
+    if !options.contains(where: { $0.0 == days }) {
+      options.insert((days, "\(days) 日ごと"), at: 2)
+    }
+    return options
+  }
+
+  private var memory: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      SettingsLine(title: "記憶の定期整理", heading: true) {
+        Segments(label: "整理の頻度", selection: $configuration.upkeepDays, items: upkeepOptions)
+      }
+      Text(configuration.upkeepDays > 0
+        ? "午前3時以降に、重複した記憶をまとめます。"
+        : "定期整理は停止中です。記憶の一覧からいつでも整理できます。")
+        .foregroundStyle(Color.mantaMuted).fixedSize(horizontal: false, vertical: true)
+      Hairline().padding(.vertical, 12)
+      Toggle("会話から好みを推測する", isOn: Binding(
+        get: { inference ?? true }, set: { inference = $0 }
+      )).toggleStyle(MantaSwitch()).font(display.ui(15, .bold)).disabled(inference == nil)
+      Text("複数の依頼で繰り返した希望を、この Bot の提案に反映します。\nオフにして保存すると、推測した好みを消去します。")
+        .foregroundStyle(Color.mantaMuted).lineSpacing(6).fixedSize(horizontal: false, vertical: true)
     }
   }
 

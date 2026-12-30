@@ -6,13 +6,20 @@ extension Library {
       guard (Self.valid(mainBotID) || mainBotID == Self.initialBotID),
         bots.filter({ $0.id == mainBotID }).count == 1
       else { throw MantaError("メイン担当の Bot を確認できません。") }
-      return false
+      // Older releases always created @chat with upkeep disabled, even for a fresh profile.
+      guard dailyUpkeepDefault == nil else { return false }
+      dailyUpkeepDefault = true
+      if let index = bots.firstIndex(where: { $0.id == Self.initialBotID }),
+         bots[index].upkeepDays == 0, upkeep[Self.initialBotID] == nil {
+        bots[index].upkeepDays = 1
+      }
+      return true
     }
     guard !bots.contains(where: { $0.id == Self.initialBotID }) else {
       throw MantaError("メイン担当の設定を確認できません。")
     }
 
-    var bot = Bot(id: Self.initialBotID, name: "Manta", upkeepDays: 0)
+    var bot = Bot(id: Self.initialBotID, name: "Manta")
     if let choice = chatChoice {
       let matches = accounts.filter { $0.id == choice.accountID }
       if matches.count == 1, matches[0].chatModes.contains(choice.mode) {
@@ -21,6 +28,7 @@ extension Library {
       }
     }
     bots.append(bot)
+    dailyUpkeepDefault = true
     mainBotID = bot.id
     chatChoice = nil
     sessions[bot.id] = nil

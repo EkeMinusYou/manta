@@ -20,6 +20,7 @@ import Testing
     .write(to: home.appendingPathComponent("projects/web/project.json"))
   var lib = try Library.load(home)
   #expect(lib.accounts.count == 2)
+  #expect(lib.bots.allSatisfy { $0.upkeepDays == 1 })
   #expect(lib.bots.map(\.projectIDs) == [["/work/web"], ["/work/web"]])
   let choice = lib.bots[0].main
   #expect(try lib.account(choice, for: "first", home: home).id == "codex/work")

@@ -23,6 +23,7 @@ enum RuntimeCommand: Codable {
   case toggleSchedule(Automation)
   case removeSchedule(String)
   case saveBot(Bot, [Project])
+  case saveBotWithInference(Bot, [Project], Bool)
   case addAccount(Account)
   case removeAccount(Account)
   case transferAccount(AccountTransfer)
@@ -102,6 +103,8 @@ extension Store {
     case .toggleSchedule(let entry): toggleSchedule(entry)
     case .removeSchedule(let id): scheduler.remove(id)
     case .saveBot(let updated, let projects): return saveBot(updated, adding: projects)
+    case .saveBotWithInference(let updated, let projects, let enabled):
+      return saveBot(updated, adding: projects, inference: enabled)
     case .addAccount(let account): addAccount(account)
     case .removeAccount(let account): return removeAccount(account)
     case .transferAccount(let change): return transferAccount(change)

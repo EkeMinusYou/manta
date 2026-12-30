@@ -2,7 +2,7 @@ import Foundation
 
 struct MemoryReview {
     var generation = 0
-    var infer = false
+    var infer = true
     var patterns = [MemoryPattern]()
 }
 

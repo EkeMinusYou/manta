@@ -37,7 +37,7 @@ struct MemoryLedger: Codable, Equatable {
     var suppressed = Set<String>()
     var removedTopics = Set<String>()
     var activeExceptions = Set<String>()
-    var infer = false
+    var infer = true
     var rejectedPatterns = Set<String>()
 
     func published(_ digest: String) -> MemoryVersion? {
@@ -158,6 +158,19 @@ extension History {
                       [.text(slot), .text(String(decoding: data, as: UTF8.self))]) { _ in }
     }
 
+    // Before 0.8.38 the initial snapshot always contained false. Preserve any reviewed settings.
+    private func resolvedInference(_ ledger: MemoryLedger) throws -> Bool {
+        guard !ledger.infer else { return true }
+        return try query("SELECT 1 FROM memory_event WHERE kind = 'review' LIMIT 1", []) { _ in true }.isEmpty
+    }
+
+    func inferenceEnabled() throws -> Bool {
+        try Self.memoryLock.withLock {
+            let metadata = try payload(MemoryLedger.self, slot: "current") ?? MemoryLedger()
+            return try resolvedInference(metadata)
+        }
+    }
+
     private func currentLedger() throws -> MemoryLedger? {
         // Read metadata and all retained versions from the same SQLite snapshot.
         let rows = try query("""
@@ -252,6 +265,7 @@ extension History {
         let stored = try currentLedger()
         let previous = stored ?? MemoryLedger()
         var ledger = previous
+        ledger.infer = try resolvedInference(previous)
         if stored == nil {
             ledger.blocked = try readTombstones()
             ledger.reconcile(from: nil, to: text, sources: try memorySources())

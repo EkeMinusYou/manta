@@ -289,7 +289,7 @@ struct ContentView: View {
       Group {
         switch tab {
         case .work: WorkerPanel(focusedJobID: $focusedJobID)
-        case .memory: MemoryPanel(bot: bot)
+        case .memory: MemoryPanel()
         case .automation: AutomationPanel(scheduler: store.scheduler, botID: bot.id)
         }
       }.id(bot.id).frame(maxHeight: .infinity, alignment: .top)

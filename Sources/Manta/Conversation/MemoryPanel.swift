@@ -3,10 +3,8 @@ import SwiftUI
 struct MemoryPanel: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
-  let bot: Bot
   @State private var editing: NoteEditor.Target?
   @State private var removing: Removal?
-  @State private var showUpkeep = false
   @State private var showResult = false
   @State private var hasMore = false
 
@@ -187,93 +185,20 @@ struct MemoryPanel: View {
     }
   }
 
-  private var cadence: String {
-    switch bot.upkeepDays {
-    case 0: "無効"
-    case 1: "毎日  3:00"
-    case 7: "毎週  3:00"
-    default: "\(bot.upkeepDays) 日ごと  3:00"
-    }
-  }
-
   private var upkeep: some View {
-    VStack(alignment: .leading, spacing: 9) {
-      Button {
-        showUpkeep = true
-      } label: {
-        HStack(alignment: .top, spacing: 10) {
-          Image(systemName: "sparkles").foregroundStyle(display.accent.ink).frame(width: 17)
-          VStack(alignment: .leading, spacing: 8) {
-            Text("記憶の定期整理").font(display.ui(14, .bold))
-            Text(cadence).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
-          }
-          Spacer()
-          Image(systemName: "slider.horizontal.3").foregroundStyle(Color.mantaMuted)
-            .frame(width: 30, height: 24)
-        }.contentShape(Rectangle())
-      }.mantaButtonStyle(.plain).help("整理の頻度を設定").accessibilityHint("整理の頻度を設定")
-        .mantaPopover(isPresented: $showUpkeep) { UpkeepOptions(bot: bot) }
-      if store.upkeepResult.isEmpty {
-        Button("今すぐ整理") { store.tidy() }.mantaButtonStyle(.manta(.link)).padding(.leading, 22)
-      } else {
-        Button("前回の整理結果を見る") { showResult = true }
-          .mantaButtonStyle(.manta(.link)).padding(.leading, 22)
+    HStack(spacing: 10) {
+      Button("今すぐ整理") { store.tidy() }.mantaButtonStyle(.manta(.link))
+        .disabled(store.busy)
+      Spacer(minLength: 0)
+      if !store.upkeepResult.isEmpty {
+        Button("前回の結果を見る") { showResult = true }
+          .mantaButtonStyle(.manta(.link))
           .mantaPopover(isPresented: $showResult) {
             Text(store.upkeepResult).font(display.ui(14)).lineSpacing(5)
               .textSelection(.enabled).padding(20).frame(width: 305)
           }
       }
-    }.padding(.horizontal, 21).padding(.top, 18).padding(.bottom, 36)
-  }
-}
-
-struct UpkeepOptions: View {
-  @Environment(\.display) private var display
-  @EnvironmentObject private var store: Store
-  let bot: Bot
-
-  private var choices: [(Int, String)] {
-    var items = [(0, "無効"), (1, "毎日"), (7, "毎週")]
-    if !items.contains(where: { $0.0 == bot.upkeepDays }) {
-      items.append((bot.upkeepDays, "\(bot.upkeepDays) 日ごと"))
-    }
-    return items
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 15) {
-      Text("記憶の定期整理").font(display.ui(16, .bold))
-      Segments(
-        label: "整理の頻度",
-        selection: Binding(
-          get: { bot.upkeepDays },
-          set: { days in
-            guard var updated = store.bots.first(where: { $0.id == bot.id }) else { return }
-            updated.upkeepDays = days
-            store.saveBot(updated)
-          }), items: choices)
-      Text(
-        bot.upkeepDays > 0
-          ? "午前3時以降、Manta の起動中に重複した記憶をまとめます。"
-          : "定期整理は停止中です。予約した仕事は引き続き実行します。"
-      )
-      .font(display.ui(13)).lineSpacing(4).foregroundStyle(Color.mantaMuted)
-      .fixedSize(horizontal: false, vertical: true)
-      if !store.upkeepResult.isEmpty {
-        Hairline()
-        Text(store.upkeepResult).font(display.ui(13)).lineSpacing(4).textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      Button("今すぐ整理") { store.tidy() }.mantaButtonStyle(.manta(.secondary))
-      Hairline()
-      Toggle("会話から好みを推測する", isOn: Binding(
-        get: { store.memoryReview.infer },
-        set: { store.adjustMemory(.infer($0), generation: store.memoryReview.generation) }
-      )).toggleStyle(MantaSwitch()).font(display.ui(13, .medium)).disabled(store.busy)
-      Text("別々の依頼で繰り返した希望を、この Bot の提案に反映します。オフにすると推測を消去します。")
-        .font(display.ui(13)).lineSpacing(4).foregroundStyle(Color.mantaMuted)
-        .fixedSize(horizontal: false, vertical: true)
-    }.padding(20).frame(width: 320).background(Color.mantaSurface)
+    }.padding(.horizontal, 16).padding(.vertical, 18)
   }
 }
 

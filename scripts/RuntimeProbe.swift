@@ -40,6 +40,10 @@ enum RuntimeProbe {
       guard store.setChatChoice(account.chatDefault) else {
         throw MantaError(store.error ?? "Account")
       }
+      guard var other = store.addBot("Memory fixture", open: false), other.upkeepDays == 1,
+        try store.history(other.id).inferenceEnabled() else { throw MantaError("Memory defaults") }
+      other.upkeepDays = 0
+      guard store.saveBot(other, inference: false) else { throw MantaError(store.error ?? "Memory settings") }
       store.draft = "fixture"
       store.send()
       guard store.busy else { throw MantaError(store.error ?? "Turn did not start") }
@@ -47,6 +51,12 @@ enum RuntimeProbe {
     }
     guard String(pid) == (try String(contentsOf: pidFile, encoding: .utf8)) else {
       throw MantaError("Runtime was replaced")
+    }
+    if args[1] == "result" {
+      guard let other = store.bots.first(where: { $0.name == "Memory fixture" }),
+        other.upkeepDays == 0, try !store.history(other.id).inferenceEnabled(),
+        let main = store.mainBot, main.upkeepDays == 1, try store.history(main.id).inferenceEnabled()
+      else { throw MantaError("Memory settings changed after reconnect") }
     }
     if args[1] == "schedule" {
       let folder = base.appendingPathComponent("work", isDirectory: true)

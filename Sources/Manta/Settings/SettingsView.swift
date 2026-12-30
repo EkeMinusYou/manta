@@ -31,6 +31,7 @@ enum BotSettingsTab: String, CaseIterable {
   case basics = "基本"
   case agents = "会話とワーカー"
   case projects = "プロジェクト"
+  case memory = "記憶"
 }
 
 struct SettingsView: View {
@@ -40,6 +41,8 @@ struct SettingsView: View {
   var windowPanels: PanelLayout?
   @State private var resize: PanelLayout.Resize?
   @State private var draft: Bot?
+  @State private var savedInference: Bool?
+  @State private var draftInference: Bool?
   @State private var addedProjects: [Project] = []
   @State private var destination: Destination?
   @State private var resourceRevision = 0
@@ -55,7 +58,7 @@ struct SettingsView: View {
   private var original: Bot? {
     store.bots.first { $0.id == store.settingsBotID } ?? store.mainBot
   }
-  private var changed: Bool { draft.map { $0 != original } ?? false }
+  private var changed: Bool { (draft.map { $0 != original } ?? false) || savedInference != draftInference }
   private var valid: Bool {
     draft?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
   }
@@ -265,7 +268,7 @@ struct SettingsView: View {
           ).padding(.bottom, 26)
           BotSettings(
             configuration: Binding(get: { draft ?? original }, set: { draft = $0 }),
-            addedProjects: $addedProjects, tab: store.settingsBotTab
+            addedProjects: $addedProjects, inference: $draftInference, tab: store.settingsBotTab
           )
           .id(original.id)
         } else {
@@ -293,13 +296,19 @@ struct SettingsView: View {
   private func reload() {
     addedProjects = []
     draft = original
+    savedInference = nil
+    if let original {
+      store.attempt { savedInference = try store.history(original.id).inferenceEnabled() }
+    }
+    draftInference = savedInference
   }
 
   @discardableResult
   private func save() -> Bool {
     guard var value = draft else { return false }
     value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard store.saveBot(value, adding: addedProjects) else { return false }
+    let inference = draftInference == savedInference ? nil : draftInference
+    guard store.saveBot(value, adding: addedProjects, inference: inference) else { return false }
     reload()
     return true
   }

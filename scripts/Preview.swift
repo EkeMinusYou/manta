@@ -346,7 +346,6 @@ enum Preview {
     try render(ContentView(detail: .memory), store, "memory-period-compact", 860, 730, dark: true)
     store.memorySections = originalSections
     store.soul = originalSoul
-    try render(UpkeepOptions(bot: bot), store, "upkeep", 320, 425)
     try render(
       NoteEditor(target: .soul, initial: store.soul), store, "edit-soul", 580, 470, dark: true)
     try render(NoteEditor(target: .memory, initial: store.memory), store, "edit-memory", 580, 470)
@@ -580,10 +579,12 @@ enum Preview {
     try render(SettingsView(), store, "settings-agents", 1120, 740)
     store.settingsBotTab = .projects
     try render(SettingsView(), store, "settings-projects", 1120, 740)
+    store.settingsBotTab = .memory
+    try render(SettingsView(), store, "settings-memory", 1120, 740)
     var enlarged = DisplayPreferences()
     enlarged.uiScale = 120
     store.setAppearance(enlarged)
-    for (tab, name) in [(BotSettingsTab.projects, "projects"), (.basics, "bot"), (.agents, "roles")] {
+    for (tab, name) in [(BotSettingsTab.projects, "projects"), (.basics, "bot"), (.agents, "roles"), (.memory, "memory")] {
       store.settingsBotTab = tab
       try render(SettingsView(), store, "settings-compact-" + name, 860, 600, dark: true)
     }

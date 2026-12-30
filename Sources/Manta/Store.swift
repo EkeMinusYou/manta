@@ -316,8 +316,15 @@ final class Store: ObservableObject {
   }
 
   @discardableResult
-  func saveBot(_ updated: Bot, adding projects: [Project] = []) -> Bool {
-    if runtime != nil { return forward(.saveBot(updated, projects)) }
+  func saveBot(_ updated: Bot, adding projects: [Project] = [], inference: Bool? = nil) -> Bool {
+    if runtime != nil {
+      if let inference { return forward(.saveBotWithInference(updated, projects, inference)) }
+      return forward(.saveBot(updated, projects))
+    }
+    if inference != nil && turns[updated.id] != nil {
+      error = "この Bot の応答が終わってから保存してください。"
+      return false
+    }
     guard let index = bots.firstIndex(where: { $0.id == updated.id }) else {
       error = "Bot が見つかりません。"
       return false
@@ -376,7 +383,23 @@ final class Store: ObservableObject {
         }
       }
     }
+    let previous = library
     guard saveSettings(candidate) else { return false }
+    if let inference {
+      do {
+        let h = try history(old.id)
+        let ledger = try h.memorySnapshot().ledger
+        if ledger.infer != inference {
+          try h.adjustMemory(.infer(inference), expecting: ledger.generation)
+          _ = refreshMemoryGeneration(ledger.generation + 1, bot: old.id)
+          save()
+        }
+        if selected == old.id { refreshNotes() }
+      } catch {
+        if saveSettings(previous) { self.error = error.localizedDescription }
+        return false
+      }
+    }
     if restart { chatMetrics[old.id] = nil; commandInfo[old.id] = nil }
     pauseInvalidSchedules(previous: old)
     for item in pending where item.botID == old.id || item.proposal?.botID == old.id {

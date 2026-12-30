@@ -7,6 +7,50 @@ import Testing
 struct MainBotTests {
   private let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
+  @Test func memoryDefaultsAndOverridesFollowSettingsBotInsteadOfOpenChat() throws {
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home)
+    let main = try #require(store.mainBot)
+    var other = try #require(store.addBot("ソラ", open: false))
+    #expect(main.upkeepDays == 1 && other.upkeepDays == 1)
+    #expect(try store.history(main.id).inferenceEnabled())
+    #expect(try store.history(other.id).inferenceEnabled())
+    other.upkeepDays = 0
+    let command = RuntimeCommand.saveBotWithInference(other, [], false)
+    let decoded = try JSONDecoder().decode(RuntimeCommand.self, from: JSONEncoder().encode(command))
+    #expect(try store.perform(decoded))
+    let reopened = Store(home: home)
+    #expect(reopened.selected == main.id)
+    #expect(reopened.library.conversation(other.id)?.upkeepDays == 0)
+    #expect(try !reopened.history(other.id).inferenceEnabled())
+    #expect(try !reopened.history(other.id).memorySnapshot().ledger.infer)
+    #expect(reopened.mainBot?.upkeepDays == 1)
+    #expect(try reopened.history(main.id).inferenceEnabled())
+    other.upkeepDays = 7
+    #expect(reopened.saveBot(other))
+    #expect(try !reopened.history(other.id).inferenceEnabled())
+    #expect(reopened.saveBot(other, inference: true))
+    let final = Store(home: home)
+    #expect(final.library.conversation(other.id)?.upkeepDays == 7)
+    #expect(try final.history(other.id).inferenceEnabled())
+  }
+
+  @Test func oldInitialUpkeepDefaultIsMigratedOnlyOnce() throws {
+    defer { try? FileManager.default.removeItem(at: home) }
+    let main = Bot(id: Library.initialBotID, name: "Manta", upkeepDays: 0)
+    let other = Bot(id: "other", name: "ミナ", upkeepDays: 0)
+    var old = Library(bots: [main, other], dailyUpkeepDefault: nil, mainBotID: main.id)
+    try old.save(home)
+    let first = Store(home: home)
+    #expect(first.mainBot?.upkeepDays == 1)
+    #expect(first.library.conversation(other.id)?.upkeepDays == 0)
+    #expect(first.saveBot(main))
+    #expect(Store(home: home).mainBot?.upkeepDays == 0)
+    old.upkeep[main.id] = "前回の整理結果"
+    try old.save(home)
+    #expect(Store(home: home).mainBot?.upkeepDays == 0)
+  }
+
   @Test func sidebarKeepsMainFirstWithoutChangingColorsOrRegistrationOrder() throws {
     defer { try? FileManager.default.removeItem(at: home) }
     let store = Store(home: home)
