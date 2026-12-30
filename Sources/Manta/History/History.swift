@@ -56,6 +56,18 @@ final class History {
                         SELECT 1 FROM legacy_message_scope
                         WHERE legacy_message_scope.seq = message.seq AND is_internal = 1
                     );
+                CREATE TABLE IF NOT EXISTS memory_state (
+                    slot TEXT PRIMARY KEY, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory_version (
+                    id TEXT PRIMARY KEY, subject TEXT NOT NULL, start REAL NOT NULL,
+                    end REAL, payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS memory_subject_time ON memory_version(subject, start, end);
+                CREATE TABLE IF NOT EXISTS memory_event (
+                    generation INTEGER PRIMARY KEY, recorded REAL NOT NULL,
+                    operation TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, versions TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS memory_source (
                     digest TEXT PRIMARY KEY, message_id TEXT NOT NULL
                 );
@@ -384,11 +396,11 @@ final class History {
         }
     }
 
-    private enum Value {
+    enum Value {
         case text(String), number(Double), integer(Int64), null
     }
 
-    private func query<T>(
+    func query<T>(
         _ sql: String, _ values: [Value], row: (OpaquePointer) -> T
     ) throws -> [T] {
         try databaseLock.withLock {
@@ -425,7 +437,7 @@ final class History {
         }
     }
 
-    private static func string(_ row: OpaquePointer, _ column: Int32) -> String? {
+    static func string(_ row: OpaquePointer, _ column: Int32) -> String? {
         guard let bytes = sqlite3_column_text(row, column) else { return nil }
         return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(row, column))), as: UTF8.self)
     }

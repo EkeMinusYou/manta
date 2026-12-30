@@ -29,6 +29,7 @@ enum RuntimeCommand: Codable {
   case addProject(URL)
   case removeProject(Project)
   case saveNote(String, Bool, String)
+  case adjustMemory(MemoryAdjustment, Int)
   case tidy(String)
   case saveSharedNote(String, SharedNote, String)
   case replaceLegacyGo(Account, String, CLILink)
@@ -108,6 +109,7 @@ extension Store {
     case .removeProject(let project): return removeProject(project)
     case .saveNote(let value, let isSoul, let baseline):
       saveNote(value, isSoul: isSoul, baseline: baseline)
+    case .adjustMemory(let action, let generation): adjustMemory(action, generation: generation)
     case .tidy(let id): tidy(id)
     case .saveSharedNote(let text, let note, let baseline):
       try saveSharedNote(text, note: note, expecting: baseline)

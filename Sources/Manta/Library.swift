@@ -15,6 +15,7 @@ struct Library: Codable {
   var projects: [Project] = []
   var jobs: [Job] = []
   var upkeep: [String: String] = [:]
+  var memoryGenerations: [String: Int]?
   var sessions: [String: String] = [:]
   var chatChoice: Choice?
   var mainBotID: String? = nil

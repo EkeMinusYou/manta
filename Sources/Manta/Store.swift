@@ -58,6 +58,7 @@ final class Store: ObservableObject {
       soul = ""
       memory = ""
       memorySections = []
+      memoryReview = MemoryReview()
       restoreRecent()
       refreshVisibleNotes()
     }
@@ -79,6 +80,7 @@ final class Store: ObservableObject {
   var delegationDrafts: [String: String] = [:]
   @Published var soul = ""
   @Published var memory = ""
+  @Published var memoryReview = MemoryReview()
   private(set) var memoryRevision: UInt64 = 0
   @Published var memorySections = [MemorySection]() {
     didSet { memoryRevision &+= 1 }
@@ -663,12 +665,10 @@ final class Store: ObservableObject {
         guard !Task.isCancelled else { return }
         do {
           let notes = try await Task.detached(priority: .utility) {
-            let soul = try h.soul()
-            let memory = try h.memory()
-            return (soul, memory, try h.memorySections(memory))
+            try h.reviewNotes(mirror: true)
           }.value
           guard !Task.isCancelled, let self, self.readable, self.selected == id else { return }
-          (self.soul, self.memory, self.memorySections) = notes
+          (self.soul, self.memory, self.memorySections, self.memoryReview) = notes
         } catch {
           guard !Task.isCancelled, let self, self.readable, self.selected == id else { return }
           self.error = error.localizedDescription
@@ -682,9 +682,7 @@ final class Store: ObservableObject {
     guard bot != nil else { return }
     attempt {
       let h = try history(selected)
-      soul = try h.soul()
-      memory = try h.memory()
-      memorySections = try h.memorySections(memory)
+      (soul, memory, memorySections, memoryReview) = try h.reviewNotes(mirror: runtime != nil)
     }
   }
   func saveNote(_ value: String, isSoul: Bool, baseline: String) {
@@ -698,10 +696,24 @@ final class Store: ObservableObject {
         try h.saveMemory(value, expecting: baseline)
       }
       library.sessions.removeValue(forKey: selected)
+      library.summaries?[selected] = nil
+      _ = refreshMemoryGeneration(try h.memorySnapshot().ledger.generation, bot: selected)
       save()
       refreshNotes()
     }
   }
+  func adjustMemory(_ action: MemoryAdjustment, generation: Int) {
+    if runtime != nil { forward(.adjustMemory(action, generation)); return }
+    attempt {
+      guard !busy else { throw MantaError("応答が終わってから保存してください。") }
+      let h = try history(selected)
+      try h.adjustMemory(action, expecting: generation)
+      _ = refreshMemoryGeneration(try h.memorySnapshot().ledger.generation, bot: selected)
+      save()
+      refreshNotes()
+    }
+  }
+
   func tidy() { tidy(selected) }
   func tidy(_ id: String) {
     if runtime != nil { forward(.tidy(id)); return }
@@ -712,8 +724,24 @@ final class Store: ObservableObject {
       save()
     }
   }
+  private var nextMemoryCheck = Date.distantPast
+
   func tick() {
     guard runtime == nil, readable else { return }
+    if nextMemoryCheck <= Date() {
+      nextMemoryCheck = Calendar.current.dateInterval(of: .day, for: Date())?.end ?? Date().addingTimeInterval(3600)
+      for bot in bots {
+        let db = folder(bot.id).appendingPathComponent("manta-history.sqlite3")
+        guard FileManager.default.fileExists(atPath: db.path) else { continue }
+        attempt {
+          let snapshot = try history(bot.id).memorySnapshot()
+          if refreshMemoryGeneration(snapshot.ledger.generation, bot: bot.id) {
+            if bot.id == selected { refreshNotes() }
+            save()
+          }
+        }
+      }
+    }
     advanceGoals()
     tickWorktreeCleanup()
     scheduler.tick(

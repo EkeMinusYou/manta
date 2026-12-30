@@ -11,6 +11,8 @@ struct MemorySection: Identifiable {
     let text: String
     let source: MemorySource?
     let itemText: String?
+    var version: MemoryVersion?
+    var supplemental: Bool { version?.published == false }
 }
 
 enum MemoryChange {
@@ -68,7 +70,7 @@ enum MemoryChange {
     }
 }
 
-private struct MemoryDocument {
+struct MemoryDocument {
     let lines: [Substring]
     let items: [Int: String]
     let isolatedParagraphs: IndexSet
@@ -130,10 +132,10 @@ private struct MemoryDocument {
 }
 
 extension History {
-    private static let memoryLock = NSLock()
+    static let memoryLock = NSLock()
 
     func soul() throws -> String { try readText("SOUL.md") }
-    func memory() throws -> String { try readText("MEMORY.md") }
+    func memory() throws -> String { try memorySnapshot().text }
 
     func saveSoul(_ value: String, expecting baseline: String? = nil) throws {
         if let baseline, try soul() != baseline { throw HistoryError.memoryChanged }
@@ -166,97 +168,64 @@ extension History {
     }
 
     func saveMemory(_ value: String, expecting baseline: String?) throws {
-        try Self.memoryLock.withLock {
-            let old = try memory()
-            if let baseline, old != baseline { throw HistoryError.memoryChanged }
-            let new = Set(Self.entries(value).keys)
-            let removed = Set(Self.entries(old).keys).subtracting(new)
-            try recordRemoval(removed)
-            try writeText(value, to: "MEMORY.md")
+        try editMemory(kind: "edit") { state, text in
+            if let baseline, !baseline.utf8.elementsEqual(text.utf8) { throw HistoryError.memoryChanged }
+            state.reconcile(from: text, to: value)
+            text = value
         }
     }
 
     func remember(_ value: String, source: String? = nil) throws {
-        try Self.memoryLock.withLock {
-            let previous = try memory()
-            let tombstones = try readTombstones()
-            var known = Set(Self.entries(previous).keys)
-            let additions = Self.lines(value).compactMap { line -> String? in
-                guard let entry = Self.fact(line),
-                      !tombstones.contains(entry.digest),
-                      known.insert(entry.key).inserted else { return nil }
-                return "- " + entry.body
-            }
-            guard !additions.isEmpty else { return }
-            let prefix = previous.isEmpty || previous.hasSuffix("\n") ? previous : previous + "\n"
-            try writeText(prefix + additions.joined(separator: "\n") + "\n", to: "MEMORY.md")
-            for entry in additions.compactMap(Self.fact) {
-                try setMemorySource(source, for: entry.digest)
+        try editMemory(kind: "add") { state, text in
+            for line in Self.lines(value) {
+                guard let fact = Self.fact(line), !state.blocked.contains(fact.digest),
+                      Self.entries(text)[fact.key] == nil else { continue }
+                let evidence = try validEvidence(source)
+                try state.add(body: fact.body, evidence: evidence, text: &text)
             }
         }
     }
 
     @discardableResult
     func updateMemory(replacing previous: String, with replacement: String, source: String? = nil) throws -> Bool {
-        try Self.memoryLock.withLock {
+        var changed = false
+        try editMemory(kind: "replace") { state, text in
             guard let prior = Self.fact(previous), let proposed = Self.fact(replacement),
-                  !replacement.contains("\n"), !replacement.contains("\r"),
-                  prior.key != proposed.key else { return false }
-            let old = try memory()
-            let entries = Self.entries(old)
-            guard let indices = entries[prior.key], !indices.isEmpty,
-                  try !readTombstones().contains(proposed.digest) else { return false }
-            var lines = Self.lines(old)
-            let replacementExists = entries[proposed.key] != nil
-            for index in indices.reversed() {
-                if index == indices.first, !replacementExists {
-                    lines[index] = "- " + proposed.body
-                } else {
-                    lines.remove(at: index)
-                }
-            }
-            try recordRemoval([prior.key])
-            try writeText(lines.joined(separator: "\n"), to: "MEMORY.md")
-            if !replacementExists { try setMemorySource(source, for: proposed.digest) }
-            return true
+                  !replacement.contains(where: \.isNewline), prior.key != proposed.key,
+                  !state.blocked.contains(proposed.digest),
+                  let item = state.published(prior.digest), Self.entries(text)[proposed.key] == nil else { return }
+            try state.replace(item, body: proposed.body, evidence: validEvidence(source), text: &text)
+            changed = true
         }
+        return changed
     }
 
     func tidy() throws -> String {
-        try Self.memoryLock.withLock {
-            let old = try memory()
-            let duplicateIndices = Set(Self.entries(old).values.flatMap { $0.dropFirst() })
-            guard !duplicateIndices.isEmpty else { return "記憶に重複はありませんでした。" }
-            let updated = Self.lines(old).enumerated().compactMap { index, line in
-                duplicateIndices.contains(index) ? nil : line
-            }.joined(separator: "\n")
-            try writeText(updated, to: "MEMORY.md")
-            return "重複した記憶を \(duplicateIndices.count) 件まとめました。"
+        var count = 0
+        try editMemory(kind: "tidy") { _, text in
+            let duplicates = Set(Self.entries(text).values.flatMap { $0.dropFirst() })
+            count = duplicates.count
+            if count > 0 {
+                text = Self.lines(text).enumerated().compactMap { duplicates.contains($0.offset) ? nil : $0.element }
+                    .joined(separator: "\n")
+            }
         }
+        return count == 0 ? "記憶に重複はありませんでした。" : "重複した記憶を \(count) 件まとめました。"
     }
 
     private static let tombstoneName = ".memory-tombstones.json"
 
-    private func readTombstones() throws -> Set<String> {
+    func readTombstones() throws -> Set<String> {
         let value = try readText(Self.tombstoneName)
         guard !value.isEmpty else { return [] }
         return try JSONDecoder().decode(Set<String>.self, from: Data(value.utf8))
-    }
-
-    private func recordRemoval(_ removed: Set<String>) throws {
-        guard !removed.isEmpty else { return }
-        var persisted = try readTombstones()
-        persisted.formUnion(removed.map(Self.digest))
-        for key in removed { try setMemorySource(nil, for: Self.digest(key)) }
-        let data = try JSONEncoder().encode(persisted.sorted())
-        try writeText(String(decoding: data, as: UTF8.self), to: Self.tombstoneName)
     }
 
     private static func lines(_ value: String) -> [String] {
         value.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     }
 
-    private static func entries(_ value: String) -> [String: [Int]] {
+    static func entries(_ value: String) -> [String: [Int]] {
         let lines = lines(value)
         var fence: String?
         var result: [String: [Int]] = [:]
@@ -277,7 +246,7 @@ extension History {
         return result
     }
 
-    private static func fact(_ line: String) -> (key: String, body: String, digest: String)? {
+    static func fact(_ line: String) -> (key: String, body: String, digest: String)? {
         var body = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty, let first = body.first, !"#>|<`~".contains(first) else { return nil }
         if body.hasPrefix("- ") || body.hasPrefix("* ") || body.hasPrefix("+ ") {
@@ -295,11 +264,11 @@ extension History {
         return (key, body, digest(key))
     }
 
-    private static func digest(_ value: String) -> String {
+    static func digest(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).hexString
     }
 
-    private func readText(_ name: String) throws -> String {
+    func readText(_ name: String) throws -> String {
         let url = folder.appendingPathComponent(name)
         try Self.checkRegularFile(url)
         do {
@@ -309,7 +278,7 @@ extension History {
         }
     }
 
-    private func writeText(_ value: String, to name: String) throws {
+    func writeText(_ value: String, to name: String) throws {
         let url = folder.appendingPathComponent(name)
         try Self.checkRegularFile(url)
         try value.write(to: url, atomically: true, encoding: .utf8)

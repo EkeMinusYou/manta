@@ -19,14 +19,19 @@ struct NoteEditor: View {
       case .soul: "Bot の役割や話し方を Markdown で記述します。"
       case .memory: "削除や訂正をしても元の会話は履歴に残ります。"
       case .append: "この Bot に覚えておいてほしいことを1行で入力してください。"
-      case .item: "この項目だけを更新します。元の会話は履歴に残ります。"
+      case .item(let section): section.supplemental
+        ? "適用期間を変えずに内容を訂正します。元の会話は履歴に残ります。"
+        : "この項目だけを更新します。元の会話は履歴に残ります。"
       }
     }
     var isSoul: Bool {
       if case .soul = self { return true }
       return false
     }
-    var file: String { isSoul ? "SOUL.md" : "MEMORY.md" }
+    var file: String {
+      if case .item(let section) = self, section.supplemental { return "期間のある記憶" }
+      return isSoul ? "SOUL.md" : "MEMORY.md"
+    }
     var fullDocument: Bool {
       switch self {
       case .soul, .memory: true
@@ -137,8 +142,13 @@ struct NoteEditor: View {
 
   private func save() {
     do {
-      let document = try target.document(for: text, baseline: baseline)
-      store.saveNote(document, isSoul: target.isSoul, baseline: baseline)
+      if case .item(let section) = target, section.supplemental, let version = section.version {
+        guard store.memorySections.contains(where: { $0.version == version }) else { throw HistoryError.memoryChanged }
+        store.adjustMemory(.revise(version.id, text), generation: store.memoryReview.generation)
+      } else {
+        let document = try target.document(for: text, baseline: baseline)
+        store.saveNote(document, isSoul: target.isSoul, baseline: baseline)
+      }
       if let error = store.error {
         issue = error
         store.error = nil

@@ -89,7 +89,7 @@ struct ProfileNotes: View {
         Spacer()
         Button("編集") { editor = .memory }.mantaButtonStyle(.manta(.link)).disabled(store.busy)
       }
-      let notes = store.memorySections.filter { $0.itemText != nil }
+      let notes = store.memorySections.filter { $0.itemText != nil && !$0.supplemental && $0.version?.disputed != true }
       if notes.isEmpty {
         DeskNote(store.memory.isEmpty ? "まだ記憶はありません。" : String(store.memory.prefix(480)))
       }

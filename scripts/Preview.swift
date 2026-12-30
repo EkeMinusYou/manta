@@ -173,10 +173,26 @@ enum Preview {
       text: "認証エラーにメールとパスワードのどちらが違うか書かないで。")
     try history.append(wording)
     try history.remember("認証エラーでは、メールアドレスとパスワードのどちらが違うかを伏せる。", source: wording.id)
+    let reason = Message(
+      date: today.addingTimeInterval(-7 * 86400 + 35000), role: "user", text: "集計は木曜に終わります。")
+    try history.append(reason)
     let decision = Message(
-      date: today.addingTimeInterval(-7 * 86400 + 36000), role: "user", text: "集計が木曜なので週次報告は金曜に。")
+      date: today.addingTimeInterval(-7 * 86400 + 36000), role: "user", text: "週次報告は金曜に。")
     try history.append(decision)
-    try history.remember("週次報告は金曜日にまとめる。変更点と次の予定を先に書く。", source: decision.id)
+    let dateFormat = DateFormatter()
+    dateFormat.dateFormat = "yyyy-MM-dd"
+    let weekly = "週次報告は金曜日にまとめる。"
+    var initial = try MemoryContext(history.memorySnapshot())
+    initial.visible.insert(reason.id)
+    try history.learn([Directive(remember: weekly, topic: "週報", reason: reason.id)],
+                      requestID: decision.id, context: initial)
+    let temporary = Message(date: today, role: "user", text: "今週だけ木曜にして。")
+    try history.append(temporary)
+    var context = try MemoryContext(history.memorySnapshot())
+    context.prepare(request: temporary.text, projects: [])
+    try history.learn([Directive(remember: "週次報告は木曜日にまとめる。", replace: weekly,
+        starts: dateFormat.string(from: today), until: dateFormat.string(from: today.addingTimeInterval(7 * 86400)))],
+        requestID: temporary.id, context: context)
     try history.remember("レビューコメントは日本語で、コミットメッセージは英語で書く。", source: review.id)
     store.library.upkeep[bot.id] = "今日 3:00　重複した記憶を 2 件まとめました。"
     store.refreshNotes()
@@ -323,7 +339,14 @@ enum Preview {
     store.draft = ""
     try render(ContentView(detail: .memory), store, "memory", 1280, 856)
     try render(ContentView(detail: .memory), store, "memory-compact", 860, 600, dark: true)
-    try render(UpkeepOptions(bot: bot), store, "upkeep", 320, 285)
+    let originalSections = store.memorySections
+    let originalSoul = store.soul
+    store.soul = ""
+    store.memorySections = Array(originalSections.dropFirst())
+    try render(ContentView(detail: .memory), store, "memory-period-compact", 860, 730, dark: true)
+    store.memorySections = originalSections
+    store.soul = originalSoul
+    try render(UpkeepOptions(bot: bot), store, "upkeep", 320, 425)
     try render(
       NoteEditor(target: .soul, initial: store.soul), store, "edit-soul", 580, 470, dark: true)
     try render(NoteEditor(target: .memory, initial: store.memory), store, "edit-memory", 580, 470)

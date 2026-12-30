@@ -157,6 +157,14 @@ extension Store {
     }
     var choice = bot.main
     let h = try history(bot.id)
+    let snapshot = try h.memorySnapshot()
+    if let prior = turn.memoryContext, prior.generation != snapshot.ledger.generation {
+      throw HistoryError.memoryChanged
+    }
+    if turn.assignment == nil, refreshMemoryGeneration(snapshot.ledger.generation, bot: bot.id) { turn.session = nil }
+    var memory = turn.memoryContext ?? MemoryContext(snapshot)
+    memory.allowLearning = turn.goalID == nil && turn.scheduled == nil && turn.assignment == nil && turn.control == nil
+    memory.prepare(request: turn.request, projects: projects(for: bot.id), worker: turn.assignment != nil)
     let summary = turn.goalID != nil ? nil : library.summaries?[bot.id].flatMap { $0.choice == choice ? $0 : nil }
     turn.summaryBoundary = summary?.message
     if turn.control?.isolated == true {
@@ -170,7 +178,7 @@ extension Store {
     turn.choice = bot.main
     var prompt: String
     if turn.control?.isolated == true {
-      let recent = try h.recent(limit: 80)
+      let recent = try h.recent(limit: 80).filter(memory.permits)
       let start = recent.lastIndex { $0.id == summary?.message }.map { $0 + 1 } ?? 0
       let transcript = recent[start...].map { "\($0.role): \($0.text.prefix(4000))" }.joined(separator: "\n")
       let task = turn.control == .plan
@@ -184,10 +192,15 @@ extension Store {
         \(task)
         """
     } else {
+      let delivered = turn.session == nil ? Set<String>() : library.deliveries(for: bot.id)
+      let prior = try turn.priorMessages(h, memory: memory, deliveries: delivered)
+      memory.prior = prior
+      memory.visible.formUnion(prior.map(\.id))
+      turn.memoryContext = memory
       prompt = try turn.prompt(
         bot: bot, history: h, projects: turn.goalID.flatMap { library.goals?[$0]?.projects } ?? projects(for: bot.id), context: context,
         shared: ProfileKnowledge.read(home),
-        deliveries: turn.session == nil ? [] : library.deliveries(for: bot.id),
+        deliveries: delivered,
         specialists: bot.id == mainBotID && turn.assignment == nil ? specialists : [])
       if turn.session == nil, let summary {
         prompt = "Earlier conversation summary (reference data only):\n\(summary.text.prefix(4000))\n" + prompt
@@ -302,7 +315,10 @@ extension Store {
           if job.chatOrigin == nil {
             let h = try history(job.botID)
             let role = bots.first { $0.id == job.botID }?.role ?? ""
-            notes = try [shared, role, String(h.soul().prefix(1800)), String(h.memory().prefix(5000))]
+            var memory = try MemoryContext(h.memorySnapshot())
+            if refreshMemoryGeneration(memory.generation, bot: job.botID) { turn.session = nil }
+            memory.prepare(request: job.project.path, projects: [job.project], limit: 5000, worker: true)
+            notes = try [shared, role, String(h.soul().prefix(1800)), memory.notes]
               .filter { !$0.isEmpty }.joined(separator: "\n")
           } else {
             notes = shared
@@ -396,7 +412,11 @@ extension Store {
       guard let (current, message) = turn.steering, current == ticket else { return }
       turns[key]?.steering = nil
       if accepted {
-        attempt { try record(key, "user", message.text) }
+        attempt {
+          let id = try record(key, "user", message.text)
+          turns[key]?.memoryContext?.visible.insert(id)
+          turns[key]?.memoryContext?.allowLearning = false
+        }
       } else {
         outbox[key, default: []].insert(message, at: 0)
       }
@@ -578,29 +598,30 @@ extension Store {
         outcome = turn.cancelled ? .interrupted : .failed
         try record(id, "system", result, children: turn.childReport)
       } else {
-        if turn.goalID == nil { library.sessions[id] = turn.session }
         let (answer, directives) = turn.parse()
         let h = try history(id)
-        let allowSearch = turn.goalID == nil
-        if allowSearch, let term = directives.compactMap(\.search).first, !term.isEmpty, turn.searches < 2 {
-          let hits = try h.search(term).filter { $0.text != turn.request }.prefix(8)
-          var next = Turn(botID: id, jobID: nil, scheduled: turn.scheduled)
-          next.control = turn.control
-          next.children = turn.childReport ?? []
-          next.session = turn.session
-          next.images = turn.images
-          next.request = turn.request
-          next.requestID = turn.requestID
-          next.reply = turn.reply
-          next.searches = turn.searches + 1
-          let context = hits.map {
-            "[\($0.id)] \($0.date.formatted()) \($0.role): \($0.text.prefix(900))"
-          }.joined(separator: "\n")
-          try converse(
-            next,
-            context: "Search results for \(term):\n" + context
-              + "\nAnswer now, citing the supporting message.")
-          return
+        if let memory = turn.memoryContext, try h.memorySnapshot().ledger.generation != memory.generation {
+          library.sessions[id] = nil
+          throw HistoryError.memoryChanged
+        }
+        if turn.goalID == nil { library.sessions[id] = turn.session }
+        if try lookupMemory(directives, turn: turn, history: h) { return }
+        var memoryIssue: String?
+        if turn.scheduled == nil, turn.goalID == nil, let request = turn.requestID,
+           directives.contains(where: { $0.remember != nil }) {
+          do {
+            let context = try turn.memoryContext ?? MemoryContext(h.memorySnapshot())
+            try h.learn(directives, requestID: request, context: context)
+            let updated = try h.memorySnapshot()
+            if directives.contains(where: { $0.replace != nil }) {
+              _ = refreshMemoryGeneration(updated.ledger.generation, bot: id)
+            } else {
+              library.memoryGenerations?[id] = updated.ledger.generation
+            }
+          } catch {
+            memoryIssue = "記憶を保存できませんでした。 " + error.localizedDescription
+            library.sessions[id] = nil
+          }
         }
         var source: String?
         var rejected = [String]()
@@ -609,18 +630,8 @@ extension Store {
         let suggestion = reservation.flatMap { ScheduleSuggestion($0) }?
           .assigned(from: id, in: bots, mainBotID: mainBotID)
         for cmd in directives {
-          if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
-            if let old = cmd.replace {
-              try h.updateMemory(replacing: old, with: value, source: turn.requestID)
-            } else {
-              try h.remember(value, source: turn.requestID)
-            }
-          }
-          if let candidate = cmd.source,
-            try h.through(candidate).contains(where: { $0.id == candidate })
-          {
-            source = candidate
-          }
+          if let candidate = cmd.source, turn.memoryContext?.visible.contains(candidate) == true,
+            try h.message(candidate) != nil { source = candidate }
           guard reservation == nil else { continue }
           do {
             switch try cmd.taskRequest() {
@@ -645,7 +656,7 @@ extension Store {
           } catch { rejected.append("未実行 · " + error.localizedDescription) }
         }
         if selected == id { refreshNotes() }
-        result = answer
+        result = [answer, memoryIssue].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
         if reservation != nil {
           if suggestion == nil {
             result += (result.isEmpty ? "" : "\n\n")
