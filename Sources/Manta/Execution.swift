@@ -430,6 +430,12 @@ extension Store {
       guard let account, accounts.contains(account),
         library.conversation(turn.botID)?.allowed.contains(account.id) == true
       else { return }
+      if let samples = reading.samples, !samples.isEmpty {
+        attempt {
+          try history(turn.botID).recordUsage(
+            samples, account: account, session: turn.session ?? turn.nonce)
+        }
+      }
       if turn.control?.isolated != true, let tokens = reading.tokens {
         if key == turn.botID { chatMetrics[key] = tokens }
         if let key = turn.goalID, let input = tokens.input, let output = tokens.output {

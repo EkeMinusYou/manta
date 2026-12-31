@@ -166,7 +166,8 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(result, "Rejected")
         XCTAssertEqual(readings, [
             UsageReading(tokens: UsageTokens(contextUsed: 73, contextLimit: 200)),
-            UsageReading(tokens: UsageTokens(input: 70, output: 3, contextUsed: 73, contextLimit: 200)),
+            UsageReading(tokens: UsageTokens(input: 70, output: 3, contextUsed: 73, contextLimit: 200),
+                         samples: [try XCTUnwrap(UsageSample(model: "opencode-go/kimi-k3", tokens: UsageTokens(input: 70, output: 3)))]),
         ])
     }
 }

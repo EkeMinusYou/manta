@@ -39,10 +39,12 @@ struct ClaudeTurn {
         let children = ChildRegistry(emit)
         var streamed = false
         var sessionID: String?
+        var model = ""
         while true {
             let message = try wire.read()
             if children.claude(message) { continue }
             let type = str(message["type"])
+            if type == "system" { model = message["model"] as? String ?? model }
             if let id = message["session_id"] as? String, id != sessionID {
                 sessionID = id
                 emit(.session(id))
@@ -58,6 +60,7 @@ struct ClaudeTurn {
                 }
             case "assistant":
                 let assistant = dict(message["message"])
+                model = assistant["model"] as? String ?? model
                 for block in assistant["content"] as? [WireObject] ?? [] {
                     switch str(block["type"]) {
                     case "text" where !streamed:
@@ -75,8 +78,10 @@ struct ClaudeTurn {
                 let windows = TurnMetrics.claudeWindows(dict(message["rate_limit_info"]))
                 if !windows.isEmpty { emit(.usage(UsageReading(windows: windows))) }
             case "result":
-                if let tokens = TurnMetrics.claudeTokens(dict(message["usage"])) {
-                    emit(.usage(UsageReading(tokens: tokens)))
+                let tokens = TurnMetrics.claudeTokens(dict(message["usage"]))
+                let samples = TurnMetrics.claudeSamples(message, model: model, tokens: tokens)
+                if tokens != nil || !samples.isEmpty {
+                    emit(.usage(UsageReading(tokens: tokens, samples: samples)))
                 }
                 if message["is_error"] as? Bool == true || str(message["subtype"]).hasPrefix("error") {
                     let detail = (message["errors"] as? [String])?.joined(separator: "\n") ?? str(message["result"])

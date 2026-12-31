@@ -27,6 +27,7 @@ struct UsageReading: Codable, Equatable, Sendable {
   var plan: String?
   var credits: String?
   var tokens: UsageTokens?
+  var samples: [UsageSample]?
 
   static func number(_ value: Any?) -> Double? {
     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),

@@ -53,6 +53,9 @@ enum RuntimeProbe {
       throw MantaError("Runtime was replaced")
     }
     if args[1] == "result" {
+      let calls = try store.history(store.selected).usageCalls(accounts: store.usageAccounts, since: .distantPast)
+      guard calls.count == 1, calls.first?.samples.first?.tokens.total == 108,
+        calls.first?.samples.first?.cost != nil else { throw MantaError("Usage after reconnect") }
       guard let other = store.bots.first(where: { $0.name == "Memory fixture" }),
         other.upkeepDays == 0, try !store.history(other.id).inferenceEnabled(),
         let main = store.mainBot, main.upkeepDays == 1, try store.history(main.id).inferenceEnabled()

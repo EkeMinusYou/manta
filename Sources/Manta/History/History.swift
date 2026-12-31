@@ -81,6 +81,10 @@ final class History {
                 CREATE TABLE IF NOT EXISTS native_children (
                     owner_id TEXT PRIMARY KEY, report TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS usage_call (
+                    recorded REAL NOT NULL, account TEXT NOT NULL, session TEXT NOT NULL, samples TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS usage_account_date ON usage_call(account, recorded);
                 CREATE TABLE IF NOT EXISTS schedule_suggestion (
                     answer_id TEXT PRIMARY KEY, suggestion TEXT NOT NULL
                 );

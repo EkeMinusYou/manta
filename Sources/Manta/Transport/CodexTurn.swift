@@ -6,6 +6,7 @@ final class CodexTurn {
     private let emit: (AgentEvent) -> Void
     private lazy var children = ChildRegistry(emit)
     private var threadID = ""
+    private var meter = CodexMeter()
     private var turnID: String?
     private var completion: WireObject?
     private var streamedItems: Set<String> = []
@@ -40,6 +41,7 @@ final class CodexTurn {
             opened = try wire.rpc("thread/start", params, jsonRPC: false, receive: receive)
         }
         threadID = str(dict(opened["thread"])["id"])
+        meter.model = opened["model"] as? String ?? choice.model
         guard !threadID.isEmpty else { throw AgentFailure(message: "Codex がスレッド ID を返しませんでした。") }
         emit(.session(threadID))
         var input: [WireObject] = []
@@ -80,8 +82,8 @@ final class CodexTurn {
         case "thread/tokenUsage/updated":
             guard params["threadId"] as? String == threadID,
                   let turnID, params["turnId"] as? String == turnID else { return }
-            if let tokens = TurnMetrics.codex(dict(params["tokenUsage"])) {
-                emit(.usage(UsageReading(tokens: tokens)))
+            if let reading = meter.reading(dict(params["tokenUsage"])) {
+                emit(.usage(reading))
             }
         case "turn/started":
             recordTurnID(str(dict(params["turn"])["id"]))

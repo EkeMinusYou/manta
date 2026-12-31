@@ -22,13 +22,14 @@ read -r init
 echo '{"id":1,"result":{}}'
 read -r ready
 read -r session
-echo '{"id":2,"result":{"thread":{"id":"test"}}}'
+echo '{"id":2,"result":{"thread":{"id":"test"},"model":"gpt-5.4"}}'
 read -r prompt
 echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
 if [[ "$PWD" != */work ]]; then
 echo '{"id":4,"method":"item/permissions/requestApproval","params":{"threadId":"test","permissions":{}}}'
 read -r answer
 fi
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"test","turnId":"turn","tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":40,"outputTokens":8},"total":{"totalTokens":108}}}}'
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"test","itemId":"a","delta":"done"}}'
 echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"status":"completed"}}}'
 CLI

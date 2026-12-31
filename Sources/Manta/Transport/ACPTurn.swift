@@ -106,7 +106,11 @@ final class ACPTurn {
         ], jsonRPC: true, timeout: nil, receive: receive)
         if str(result["stopReason"]) == "cancelled" { throw CancellationError() }
         if let tokens = TurnMetrics.acpResult(dict(result["usage"]), context: context) {
-            emit(.usage(UsageReading(tokens: tokens)))
+            let current = options(opened).first { str($0["category"]) == "model" || str($0["id"]) == "model" }
+            let fallback = current?["currentValue"] as? String ?? str(dict(opened["models"])["currentModelId"])
+            let model = provider == .go ? try GoModel.resolve(choice.model) : (choice.model.isEmpty ? fallback : choice.model)
+            let sample = TurnMetrics.acpSample(dict(result["usage"]), model: model, tokens: tokens)
+            emit(.usage(UsageReading(tokens: tokens, samples: sample.map { [$0] })))
         }
     }
 

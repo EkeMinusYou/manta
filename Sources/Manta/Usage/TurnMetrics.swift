@@ -83,3 +83,49 @@ enum TurnMetrics {
     tokens == UsageTokens() ? nil : tokens
   }
 }
+
+extension TurnMetrics {
+  static func claudeSamples(_ message: WireObject, model: String, tokens: UsageTokens?) -> [UsageSample] {
+    let models = dict(message["modelUsage"])
+    let samples = models.keys.sorted().compactMap { key -> UsageSample? in
+      let row = dict(models[key])
+      let parts = UsageTokens(
+        input: count(row["inputTokens"]), output: count(row["outputTokens"]),
+        cacheRead: count(row["cacheReadInputTokens"]), cacheWrite: count(row["cacheCreationInputTokens"]))
+      return UsageSample(model: key, tokens: parts, reportedCost: UsageReading.number(row["costUSD"]))
+    }
+    if !samples.isEmpty, samples.count == models.count { return samples }
+    guard let tokens, let sample = UsageSample(
+      model: models.count > 1 ? "" : models.keys.first ?? model,
+      tokens: tokens, reportedCost: UsageReading.number(message["total_cost_usd"]))
+    else { return [] }
+    return [sample]
+  }
+
+  static func acpSample(_ reading: WireObject, model: String, tokens: UsageTokens) -> UsageSample? {
+    guard let input = tokens.input, let output = tokens.output else { return nil }
+    var parts = tokens
+    parts.cacheRead = count(reading["cachedReadTokens"])
+    parts.cacheWrite = count(reading["cachedWriteTokens"])
+    let total = UsageReading.number(reading["totalTokens"])
+    let includesCache = total == Double(input) + Double(output)
+    return UsageSample(model: model, tokens: parts, reasoning: count(reading["thoughtTokens"]),
+                       includesCache: includesCache)
+  }
+}
+
+// Codex repeats the last call alongside thread-wide totals, including on resume.
+struct CodexMeter {
+  var model = ""
+  private var previous: Int?
+
+  mutating func reading(_ usage: WireObject) -> UsageReading? {
+    guard let tokens = TurnMetrics.codex(usage) else { return nil }
+    let total = UsageReading.number(dict(usage["total"])["totalTokens"]).flatMap(Int.init(exactly:))
+    if let total, total == previous { return nil }
+    let reasoning = UsageReading.number(dict(usage["last"])["reasoningOutputTokens"]).flatMap(Int.init(exactly:))
+    let sample = UsageSample(model: model, tokens: tokens, reasoning: reasoning, includesCache: true)
+    if sample != nil { previous = total }
+    return UsageReading(tokens: tokens, samples: sample.map { [$0] })
+  }
+}
