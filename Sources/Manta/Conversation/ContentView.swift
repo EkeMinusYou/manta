@@ -133,7 +133,7 @@ struct ContentView: View {
           }
         }
         if !accounts.isEmpty {
-          UsageBar(usage: store.usage, accounts: accounts)
+          UsageBar(usage: store.usage, accounts: accounts, available: geometry.size)
             .id(store.selected)
         } else if !direct {
           ServiceFooter()

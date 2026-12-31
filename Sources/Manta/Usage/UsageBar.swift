@@ -7,6 +7,8 @@ struct UsageBar: View {
   @Environment(\.display) private var display
   @ObservedObject var usage: UsageStore
   let accounts: [Account]
+  let available: CGSize
+  @State private var showingReport = false
   @State private var selected: Account?
   @State private var now = Date()
 
@@ -31,6 +33,19 @@ struct UsageBar: View {
         .help("使用量の内訳を開く")
         .mantaPopover(item: $selected, arrowEdge: .bottom) { account in
           UsageDetails(usage: usage, accountID: account.id)
+        }
+        Button {
+          showingReport = true
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "chart.xyaxis.line")
+            Text("推移")
+          }.fixedSize()
+        }
+        .mantaButtonStyle(PanelButton()).help("トークンと推定コストの推移を開く")
+        .mantaSheet(isPresented: $showingReport) {
+          UsageReportSheet(usage: usage)
+            .frame(width: min(960, available.width - 32), height: min(780, available.height - 48))
         }
         Hairline(vertical: true).frame(height: 16)
         if let first = rows.first {

@@ -121,6 +121,7 @@ syntax-dark|na32c5fe6c2c948c29c21fcd52114480c|会話のコード · 狭幅ダー
 reading-width|n4a2a956ac7db4e8ba43e69834ce9ce19|読み幅の微調整
 wide-usage|n80d86f2944fe430ba03f92fe42e6b8bf|広い画面と使用量
 usage-detail|n0fa48e6bd56f4f01b9380f510361d699|使用量の内訳
+usage-report|nfef9ce4ff10d4112b6703d2b36dad38d|使用量の推移
 usage-groups|n99cbd41d8adb4198bf2551b2d9b973e4|モデル別の内訳
 usage-large|nb469c5fb52eb4d60acecd139e31968c8|最小幅での使用量
 folded-log|nb5a781a0f2804542a442924f9242f121|長い貼り付け

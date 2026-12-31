@@ -615,6 +615,35 @@ enum Preview {
       store.library = saved
       store.setAppearance(DisplayPreferences())
     }
+    let now = Date()
+    var calls = [UsageCall]()
+    for (i, n) in [56, 24, 63, 19, 94, 61, 28].enumerated() {
+      let time = Calendar.current.date(byAdding: .day, value: i - 6, to: now)!
+      for (provider, model, amount) in [
+        (Provider.codex, "gpt-5.4", n), (.claude, "claude-sonnet-4-6", [12, 37, 44, 52, 67, 64, 19][i])
+      ] {
+        let sample = UsageSample(model: model, tokens: UsageTokens(
+          input: amount * 15500, output: amount * 2050, cacheRead: amount * 51000), reasoning: amount * 700)!
+        calls.append(UsageCall(date: time, session: model + String(i % 6), provider: provider, samples: [sample]))
+      }
+    }
+    let report = UsageReport(calls: calls, days: 7, now: now)
+    try render(UsageReportView(period: .constant(7), report: report), store, "usage-report", 960, 780, dark: true)
+    try render(UsageReportView(period: .constant(7), report: UsageReport(calls: [], days: 7)), store,
+               "usage-report-empty", 828, 552)
+    var big = DisplayPreferences()
+    big.uiScale = 120
+    store.setAppearance(big)
+    try render(UsageReportView(period: .constant(7), report: report, tokens: true, byModel: true), store,
+               "usage-report-compact", 828, 552)
+    try render(UsageReportView(period: .constant(7), report: report, tokens: true, byModel: true), store,
+               "usage-report-models", 828, 1030)
+    let unknown = UsageSample(model: "opencode-go/kimi-k3", tokens: UsageTokens(input: 2100, output: 350))!
+    calls.append(UsageCall(date: now, session: "extra", provider: .go, samples: [unknown]))
+    let mixed = UsageReport(calls: calls, days: 30, now: now)
+    try render(UsageReportView(period: .constant(30), report: mixed, byModel: true), store,
+               "usage-report-mixed", 828, 1250, dark: true)
+    store.setAppearance(DisplayPreferences())
     let agy = Account(provider: .agy, name: "work")
     let go = Account(provider: .go, name: "team@example.com · Studio")
     if let index = store.library.accounts.firstIndex(where: { $0.id == work.id }) {
