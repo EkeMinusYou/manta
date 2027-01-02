@@ -9,12 +9,13 @@ enum AgentRole: String, Codable {
     self == .conversation ? bot.main : bot.workerChoice
   }
 
-  func replacing(_ original: Choice, with account: Account, model: String) -> Choice {
+  func replacing(_ original: Choice, with account: Account, model: String, effort: String? = nil) -> Choice {
     var choice = original
     if original.accountID != account.id {
       choice = self == .conversation ? account.chatDefault : Choice(accountID: account.id)
     }
     choice.model = model
+    choice.effort = effort
     return choice
   }
 }
@@ -61,7 +62,7 @@ extension Store {
 
   func checkSelection(_ choice: Choice, role: AgentRole, bot: Bot, original: Choice? = nil) throws {
     let account = try library.account(choice, for: bot.id, home: home)
-    let expected = role.replacing(original ?? role.current(bot), with: account, model: choice.model)
+    let expected = role.replacing(original ?? role.current(bot), with: account, model: choice.model, effort: choice.effort)
     guard expected == choice else { throw MantaError("権限の変更は Bot の設定から行ってください。") }
     if account.provider == .go { _ = try GoModel.resolve(choice.model) }
   }

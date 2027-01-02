@@ -95,16 +95,20 @@ final class ACPTurn {
 
         if provider == .go {
             let model = try GoModel.resolve(choice.model)
-            let applied = try setConfig("model", to: model)
+            let value = model + (choice.effort.map { "/" + $0 } ?? "")
+            let applied = try setConfig("model", to: value)
+            try verifyEffort(choice, applied: applied)
             guard options(applied).contains(where: { str($0["id"]) == "model" && str($0["currentValue"]) == model }) else {
                 throw AgentFailure(message: "指定した OpenCode Go モデルを確認できませんでした。")
             }
         } else {
             if !choice.model.isEmpty {
+                let target = choice.model + (choice.effort.map { "-" + $0 } ?? "")
                 if let option = options(opened).first(where: { str($0["category"]) == "model" || str($0["id"]) == "model" }) {
-                    _ = try setConfig(str(option["id"]), to: choice.model)
+                    let applied = try setConfig(str(option["id"]), to: target)
+                    try verifyEffort(choice, applied: applied)
                 } else {
-                    _ = try wire.rpc("session/set_model", ["sessionId": sessionID, "modelId": choice.model], jsonRPC: true, receive: receive)
+                    _ = try wire.rpc("session/set_model", ["sessionId": sessionID, "modelId": target], jsonRPC: true, receive: receive)
                 }
             }
             if !choice.mode.isEmpty { try setAgyMode(choice.mode, opened: opened) }
@@ -123,6 +127,16 @@ final class ACPTurn {
             let model = provider == .go ? try GoModel.resolve(choice.model) : (choice.model.isEmpty ? fallback : choice.model)
             let sample = TurnMetrics.acpSample(dict(result["usage"]), model: model, tokens: tokens)
             emit(.usage(UsageReading(tokens: tokens, samples: sample.map { [$0] })))
+        }
+    }
+
+    private func verifyEffort(_ choice: Choice, applied: WireObject) throws {
+        guard let effort = choice.effort else { return }
+        let match = options(applied).first {
+            str($0["category"]) == "thought_level" || ["effort", "thought_level", "variant"].contains(str($0["id"]))
+        }
+        guard match?["currentValue"] as? String == effort else {
+            throw AgentFailure(message: "選択した推論の強さを確認できませんでした。モデルを選び直してください。")
         }
     }
 

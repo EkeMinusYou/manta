@@ -27,13 +27,15 @@ struct AgentSelectionTests {
     let bot = try #require(store.bot)
     store.library.sessions[bot.id] = "old-session"
     store.draft = "draft"
-    let worker = AgentRole.worker.replacing(bot.main, with: second, model: "new")
+    let worker = AgentRole.worker.replacing(bot.main, with: second, model: "new", effort: "max")
     let change = store.agentChange(bot, role: .worker, choice: worker)
     #expect(store.changeAgent(change))
     #expect(store.library.sessions[bot.id] == "old-session")
     let current = try #require(store.bot)
-    let model = AgentRole.conversation.replacing(current.main, with: first, model: "after")
+    let model = AgentRole.conversation.replacing(current.main, with: first, model: "after", effort: "high")
     #expect(model.mode == "read-only")
+    #expect(model.effort == "high")
+    #expect(AgentRole.conversation.replacing(model, with: second, model: "other").effort == nil)
     let command = RuntimeCommand.changeAgent(store.agentChange(current, role: .conversation, choice: model))
     let decoded = try JSONDecoder().decode(RuntimeCommand.self, from: JSONEncoder().encode(command))
     #expect(try store.perform(decoded))

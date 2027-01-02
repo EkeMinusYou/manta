@@ -29,6 +29,7 @@ final class TransportTests: XCTestCase {
         case "$start" in *'"thread/resume"'*'"threadId":"saved"'*) ;; *) exit 2 ;; esac
         printf '%s\n' '{"id":2,"result":{"thread":{"id":"saved"}}}'
         IFS= read -r turn
+        case "$turn" in *'"effort":"xhigh"'*) ;; *) exit 8 ;; esac
         printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
         printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":7,"params":{"threadId":"saved","availableDecisions":"decline"}}'
         IFS= read -r unsupported
@@ -62,7 +63,7 @@ final class TransportTests: XCTestCase {
                 answer(1)
             default: break
             }
-        }.run(cwd: URL(fileURLWithPath: "/tmp"), choice: Choice(), session: "saved", prompt: "Report day?")
+        }.run(cwd: URL(fileURLWithPath: "/tmp"), choice: Choice(effort: "xhigh"), session: "saved", prompt: "Report day?")
         XCTAssertEqual(permissionCount, 1)
         XCTAssertEqual(result, "金曜日")
         XCTAssertEqual(readings.count, 2)
@@ -135,8 +136,8 @@ final class TransportTests: XCTestCase {
         case "$resume" in *'"session/resume"'*'"sessionId":"saved"'*) ;; *) exit 2 ;; esac
         printf '%s\n' '{"id":2,"result":{}}'
         IFS= read -r model
-        case "$model" in *'"model"'*'"value":"opencode-go/kimi-k3"'*) ;; *) exit 3 ;; esac
-        printf '%s\n' '{"id":3,"result":{"configOptions":[{"id":"model","currentValue":"opencode-go/kimi-k3"}]}}'
+        case "$model" in *'"model"'*'"value":"opencode-go/kimi-k3/max"'*) ;; *) exit 3 ;; esac
+        printf '%s\n' '{"id":3,"result":{"configOptions":[{"id":"model","currentValue":"opencode-go/kimi-k3"},{"id":"effort","category":"thought_level","currentValue":"max"}]}}'
         IFS= read -r prompt
         printf '%s\n' '{"id":"ask","method":"session/request_permission","params":{"sessionId":"saved","toolCall":{"title":"Read test file"},"options":[{"name":"Allow once","optionId":"once"},{"name":"Reject","optionId":"deny"}]}}'
         IFS= read -r answer
@@ -162,7 +163,7 @@ final class TransportTests: XCTestCase {
             case .usage(let usage): readings.append(usage)
             default: break
             }
-        }, provider: .go).run(cwd: URL(fileURLWithPath: "/tmp"), choice: Choice(), session: "saved", prompt: "Read test file.")
+        }, provider: .go).run(cwd: URL(fileURLWithPath: "/tmp"), choice: Choice(effort: "max"), session: "saved", prompt: "Read test file.")
         XCTAssertEqual(result, "Rejected")
         XCTAssertEqual(readings, [
             UsageReading(tokens: UsageTokens(contextUsed: 73, contextLimit: 200)),

@@ -47,6 +47,7 @@ enum RuntimeProbe {
       guard let bot = store.mainBot else { throw MantaError("Missing main bot") }
       var selected = bot.main
       selected.model = "gpt-5.4"
+      selected.effort = "high"
       guard store.changeAgent(store.agentChange(bot, role: .conversation, choice: selected)),
         store.mainBot?.main == selected, store.mainBot?.workerChoice == selected
       else { throw MantaError(store.error ?? "Agent selection") }
@@ -89,7 +90,7 @@ enum RuntimeProbe {
     }
     if args[1] == "worker" {
       guard store.scheduler.runs.count == 1, store.scheduler.runs.first?.outcome == .completed,
-        store.jobs.count == 1, store.jobs.first?.status == "完了"
+        store.jobs.count == 1, store.jobs.first?.status == "完了", store.jobs.first?.choice.effort == "high"
       else {
         throw MantaError(store.scheduler.runs.first?.result ?? "Worker did not finish")
       }

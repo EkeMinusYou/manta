@@ -96,6 +96,7 @@ final class AgentRun: @unchecked Sendable {
         if !choice.mode.isEmpty && !Self.modes(account.provider).contains(choice.mode) {
             throw AgentFailure(message: "このエージェントでは指定した権限モードを使えません。")
         }
+        try Effort.validate(choice, provider: account.provider)
         let promptImages = try images.map(PromptImage.init)
         let directory = Self.accountDirectory(account, home: home)
         let accounts = home.appendingPathComponent("accounts", isDirectory: true).resolvingSymlinksInPath()
@@ -127,6 +128,7 @@ final class AgentRun: @unchecked Sendable {
             else if choice.mode == "bypassPermissions" { arguments += ["--dangerously-skip-permissions"] }
             else { arguments += ["--permission-mode", choice.mode] }
             if !choice.model.isEmpty { arguments += ["--model", choice.model] }
+            if let effort = choice.effort { arguments += ["--effort", effort] }
             if let session { arguments += ["--resume", session] }
             if !servers.isEmpty {
                 let definitions = Dictionary(uniqueKeysWithValues: servers.map { ($0.name, $0.definition) })

@@ -24,6 +24,7 @@ read -r ready
 read -r session
 echo '{"id":2,"result":{"thread":{"id":"test"},"model":"gpt-5.4"}}'
 read -r prompt
+case "$prompt" in *'"effort":"high"'*) ;; *) exit 5 ;; esac
 echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
 if [[ "$PWD" != */work ]]; then
 echo '{"id":4,"method":"item/permissions/requestApproval","params":{"threadId":"test","permissions":{}}}'

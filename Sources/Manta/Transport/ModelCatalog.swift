@@ -4,6 +4,8 @@ struct AgentModel: Equatable, Identifiable, Sendable {
   let id: String
   let title: String
   var isDefault = false
+  var efforts: [String] = []
+  var missingEfforts = false
 }
 
 enum ModelCatalog {
@@ -53,8 +55,21 @@ enum ModelCatalog {
         process.environment = env
         let (output, status) = try IdentityProbe.read(process, seconds: 15)
         guard status == 0 else { throw unavailable(account) }
-        if account.provider == .go { try account.link?.verifyOpenCode() }
-        models = listing(String(decoding: output, as: UTF8.self), provider: account.provider)
+        let rows = listing(String(decoding: output, as: UTF8.self), provider: account.provider)
+        if account.provider == .go {
+          try account.link?.verifyOpenCode()
+          let metadata = try? GoVariants.read(executable: executable, directory: directory, environment: env,
+                                              expected: Set(rows.map(\.id)))
+          try account.link?.verifyOpenCode()
+          models = rows.map { row in
+            var model = row
+            model.efforts = metadata?[row.id] ?? []
+            model.missingEfforts = metadata?[row.id] == nil
+            return model
+          }
+        } else {
+          models = Effort.families(rows)
+        }
       }
     } catch let error as CodexAuthentication.Failure {
       throw error
@@ -98,8 +113,9 @@ enum ModelCatalog {
       }
       for row in response["data"] as? [WireObject] ?? [] where row["hidden"] as? Bool != true {
         let id = row["model"] as? String ?? str(row["id"])
+        let levels = (row["supportedReasoningEfforts"] as? [WireObject] ?? []).compactMap { $0["reasoningEffort"] as? String }
         models.append(AgentModel(id: id, title: row["displayName"] as? String ?? id,
-                                 isDefault: row["isDefault"] as? Bool == true))
+                                 isDefault: row["isDefault"] as? Bool == true, efforts: Effort.levels(levels)))
       }
       guard let cursor = response["nextCursor"] as? String, !cursor.isEmpty else { break }
       guard seen.insert(cursor).inserted, seen.count < 32 else { throw MantaError("モデル一覧が不正です。") }
@@ -120,11 +136,12 @@ enum ModelCatalog {
       let data = dict(response["response"])
       return (data["models"] as? [WireObject] ?? []).compactMap { row in
         let value = str(row["value"])
+        let levels = row["supportsEffort"] as? Bool == false ? [] : Effort.levels(row["supportedEffortLevels"] as? [String] ?? [])
         if value == "default" {
           let resolved = str(row["resolvedModel"])
-          return AgentModel(id: value, title: resolved.isEmpty ? "既定" : resolved, isDefault: true)
+          return AgentModel(id: value, title: resolved.isEmpty ? "既定" : resolved, isDefault: true, efforts: levels)
         }
-        return AgentModel(id: value, title: row["displayName"] as? String ?? value)
+        return AgentModel(id: value, title: row["displayName"] as? String ?? value, efforts: levels)
       }
     }
   }

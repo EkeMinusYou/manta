@@ -49,7 +49,9 @@ final class CodexTurn {
             input.append(["type": "text", "text": prompt, "text_elements": []])
         }
         input += images.map { ["type": "localImage", "path": $0.url.path] }
-        let started = try wire.rpc("turn/start", ["threadId": threadID, "input": input],
+        var turn: WireObject = ["threadId": threadID, "input": input]
+        if let effort = choice.effort { turn["effort"] = effort }
+        let started = try wire.rpc("turn/start", turn,
                                    jsonRPC: false, timeout: nil, receive: receive)
         recordTurnID(str(dict(started["turn"])["id"]))
         while completion == nil {

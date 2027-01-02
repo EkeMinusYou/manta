@@ -131,6 +131,7 @@ struct Library: Codable {
     else {
       throw MantaError("Bot 設定で利用を許可したアカウントを選んでください。")
     }
+    try Effort.validate(choice, provider: account.provider)
     let url = home.appendingPathComponent("accounts/\(account.id)")
     guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
       url.resolvingSymlinksInPath().path

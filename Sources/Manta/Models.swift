@@ -34,6 +34,12 @@ struct Choice: Codable, Hashable {
   var accountID = ""
   var model = ""
   var mode = ""
+  var effort: String?
+
+  var modelDescription: String {
+    guard let effort else { return model }
+    return (model.isEmpty ? "既定" : model) + " · " + Effort.label(effort)
+  }
 }
 struct Bot: Identifiable, Codable, Equatable {
   var id: String
