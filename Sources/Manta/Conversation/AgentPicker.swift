@@ -11,35 +11,81 @@ extension Choice {
   }
 }
 
-struct ComposerAgents: View {
+struct ConversationAgentPicker: View {
   @EnvironmentObject private var store: Store
   let bot: Bot
   @State private var confirmation: AgentChange?
 
   var body: some View {
-    HStack(spacing: 10) {
-      picker(.conversation)
-      Hairline(vertical: true).frame(height: 13)
-      picker(.worker)
-      Spacer(minLength: 0)
-    }
-    .mantaDialog(item: $confirmation) { change in
-      MantaDialog(
-        title: "\(change.role.rawValue)の設定を変更しますか？", icon: "calendar",
-        message: "利用先が変わる予約 \(change.schedules.count) 件を一時停止します。「スケジュール」で内容を確認して再開できます。",
-        confirm: .init("変更") { store.changeAgent(change) })
-    }
-  }
-
-  private func picker(_ role: AgentRole) -> some View {
-    let blocker = store.agentChangeBlocker(bot, role: role)
-    return AgentPicker(bot: bot, role: role, current: role.current(bot)) { choice in
-      let change = store.agentChange(bot, role: role, choice: choice)
+    let blocker = store.agentChangeBlocker(bot, role: .conversation)
+    AgentPicker(bot: bot, role: .conversation, current: bot.main) { choice in
+      let change = store.agentChange(bot, role: .conversation, choice: choice)
       if change.schedules.isEmpty { store.changeAgent(change) }
       else { confirmation = change }
     }
     .disabled(blocker != nil).opacity(blocker == nil ? 1 : 0.56)
-    .help(blocker ?? "\(role.rawValue)のエージェントとモデルを変更")
+    .help(blocker ?? "会話のエージェントとモデルを変更")
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .mantaDialog(item: $confirmation) { change in
+      MantaDialog(
+        title: "会話の設定を変更しますか？", icon: "calendar",
+        message: "利用先が変わる予約 \(change.schedules.count) 件を一時停止します。「スケジュール」で内容を確認して再開できます。",
+        confirm: .init("変更") { store.changeAgent(change) })
+    }
+  }
+}
+
+// Reserve the final size before the asynchronous catalog arrives. Otherwise the
+// popover can open near a screen edge and grow beyond it on the first refresh.
+struct AgentMenuPlacement {
+  var size = CGSize(width: 488, height: 534)
+  var edge = Edge.bottom
+
+  init() {}
+
+  init(screen: CGRect, button: CGRect, zoom: CGFloat) {
+    let above = screen.maxY - button.maxY
+    let below = button.minY - screen.minY
+    if above < size.height * zoom + 32 && below > above { edge = .top }
+    size.width = min(size.width, max(300, floor((screen.width - 40) / zoom)))
+    size.height = min(size.height, max(260, floor((max(above, below) - 32) / zoom)))
+  }
+}
+
+@MainActor
+final class AgentMenuAnchor {
+  weak var view: NSView?
+
+  func placement(zoom: CGFloat) -> AgentMenuPlacement {
+    guard let view, let window = view.window, let screen = window.screen else { return AgentMenuPlacement() }
+    let button = window.convertToScreen(view.convert(view.bounds, to: nil))
+    return AgentMenuPlacement(screen: screen.visibleFrame, button: button, zoom: zoom)
+  }
+}
+
+struct AgentMenuButton: View {
+  @Environment(\.display) private var display
+  let label: String
+  let value: String
+  let provider: Provider?
+  var symbol: String?
+  var style = DropdownStyle.field
+  let menu: (CGSize) -> AgentOptions
+  @State private var anchor = AgentMenuAnchor()
+  @State private var placement = AgentMenuPlacement()
+
+  var body: some View {
+    DropdownButton(label: label, value: value, provider: provider, symbol: symbol, style: style,
+                   edge: placement.edge, onOpen: { placement = anchor.placement(zoom: display.zoomFactor) }) { _ in
+      menu(placement.size)
+    }
+    .background(AnchorView(anchor: anchor).allowsHitTesting(false))
+  }
+
+  private struct AnchorView: NSViewRepresentable {
+    let anchor: AgentMenuAnchor
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) { anchor.view = view }
   }
 }
 
@@ -64,14 +110,13 @@ struct AgentPicker: View {
       }
       return name + " · " + model
     } ?? "未設定"
-    let automatic = role == .worker ? bot.automaticWorker : automaticTask
-    let value = (role == .worker ? "ワーカー · " : "") + (automatic ? "Bot に任せる" : agent)
-    DropdownButton(label: role.rawValue + "のエージェントとモデル", value: value,
-                   provider: automatic ? nil : account?.provider, symbol: automatic ? "wand.and.stars" : nil, style: .inline) { _ in
+    let value = automaticTask ? "Bot に任せる" : agent
+    AgentMenuButton(label: role.rawValue + "のエージェントとモデル", value: value,
+                   provider: automaticTask ? nil : account?.provider, symbol: automaticTask ? "wand.and.stars" : nil, style: .inline) { size in
       AgentOptions(role: role, current: current, accounts: allowed, original: original ?? role.current(bot),
-                   inherits: automatic, allowAutomatic: role == .task && original == nil && bot.automaticWorker, select: select)
-        .id(bot.id)
-    }.disabled(allowed.isEmpty)
+                   inherits: automaticTask, allowAutomatic: role == .task && original == nil && bot.automaticWorker,
+                   size: size, select: select)
+    }.id(bot.id).disabled(allowed.isEmpty)
   }
 }
 
@@ -86,6 +131,7 @@ struct AgentOptions: View {
   var inherits = false
   var allowAutomatic = false
   var fixedAccount = false
+  var size = AgentMenuPlacement().size
   var preview: [AgentModel]?
   var previewEffort: String?
   let select: (Choice) -> Void
@@ -98,15 +144,23 @@ struct AgentOptions: View {
       HStack {
         Text(fixedAccount ? "モデルを選択" : role.rawValue + "のエージェント")
           .font(display.ui(15, .semibold))
-        Spacer()
+          .fixedSize()
+        Spacer(minLength: 0)
+        if !fixedAccount, let account {
+          let mode = role.replacing(original ?? current, with: account, model: "").mode
+          let permission = DropdownOption.permissions(for: account.provider, current: mode).first { $0.id == mode }
+          Text(permission?.title ?? mode).font(display.ui(12, .medium))
+            .foregroundStyle(permission?.tone == .caution ? Color.mantaWarning : Color.mantaMuted)
+            .lineLimit(1).truncationMode(.middle).help(permission?.title ?? mode)
+        }
         Button { refresh += 1 } label: { Label("再取得", systemImage: "arrow.clockwise") }
-          .mantaButtonStyle(.manta(.link))
-      }.padding(.top, 12)
+          .mantaButtonStyle(.manta(.link)).fixedSize()
+      }.padding(.top, 10)
       if !fixedAccount {
         ChoiceMenu(label: "エージェントとアカウント",
                    selection: Binding(get: { browsing ?? current.accountID }, set: { browsing = $0 }),
                    options: accounts.map(DropdownOption.account))
-        if role == .worker || allowAutomatic {
+        if allowAutomatic {
           Button {
             dismiss()
             select(Choice())
@@ -120,17 +174,8 @@ struct AgentOptions: View {
         }
       }
       if let account {
-        let mode = role.replacing(original ?? current, with: account, model: "").mode
-        let permission = DropdownOption.permissions(for: account.provider, current: mode).first { $0.id == mode }
-        if !fixedAccount {
-          HStack {
-            Text("モデル")
-            Spacer()
-            Text(permission?.title ?? mode).foregroundStyle(permission?.tone == .caution ? Color.mantaWarning : Color.mantaMuted)
-          }.font(display.ui(12, .medium)).foregroundStyle(Color.mantaMuted)
-        }
         ModelOptions(account: account, selection: !inherits && current.accountID == account.id ? current : nil,
-                     preview: preview, focusedModel: previewEffort) { model, effort in
+                     width: size.width - 16, preview: preview, focusedModel: previewEffort) { model, effort in
           select(role.replacing(original ?? current, with: account, model: model, effort: effort))
         }
         .id(account).id(refresh).padding(.horizontal, -8)
@@ -138,7 +183,7 @@ struct AgentOptions: View {
         Text("利用できるアカウントを選んでください。").padding(.bottom, 16)
       }
     }
-    .padding(.horizontal, 16).frame(width: 398)
+    .padding(.horizontal, 16).frame(width: size.width, height: size.height, alignment: .top)
     .foregroundStyle(Color.mantaInk).background(Color.mantaSurface)
   }
 }
@@ -148,6 +193,7 @@ private struct ModelOptions: View {
   @Environment(\.display) private var display
   let account: Account
   let selection: Choice?
+  let width: CGFloat
   let preview: [AgentModel]?
   @State var focusedModel: String?
   let select: (String, String?) -> Void
@@ -191,27 +237,28 @@ private struct ModelOptions: View {
     let list = ModelMenu(items: items, provider: account.provider, choice: selection)
     VStack(alignment: .leading, spacing: 0) {
       if let id = focusedModel, let model = list.models[id] {
-        Button {
-          focusedModel = nil
-        } label: {
-          HStack(spacing: 8) {
-            Image(systemName: "chevron.left")
-            AgentIcon(provider: account.provider)
-            Text(model.title).lineLimit(1).truncationMode(.middle)
-          }
-        }.mantaButtonStyle(.manta(.link)).padding(.horizontal, 8).help("モデル一覧に戻る")
-        Text("Effort（推論の強さ）").font(display.ui(13, .semibold))
-          .foregroundStyle(Color.mantaMuted).padding(.horizontal, 10).padding(.top, 10)
+        HStack(spacing: 8) {
+          Button { focusedModel = nil } label: {
+            HStack(spacing: 8) {
+              Image(systemName: "chevron.left")
+              AgentIcon(provider: account.provider)
+              Text(model.title).lineLimit(1).truncationMode(.middle)
+            }
+          }.mantaButtonStyle(.manta(.link)).help("モデル一覧に戻る")
+          Spacer(minLength: 0)
+          Text("Effort（推論の強さ）").font(display.ui(13, .semibold))
+            .foregroundStyle(Color.mantaMuted).fixedSize()
+        }.padding(.horizontal, 8)
         DropdownList(options: list.levels(for: model), selection: list.selectedID == id ? list.effort ?? "" : nil,
-                     width: 382, maximumListHeight: 238) { effort in
+                     width: width, fillsSpace: true) { effort in
           select(id, effort.isEmpty ? nil : effort)
         }.id(id)
       } else {
         if let warning = list.warning {
           Text(warning).font(display.ui(12)).foregroundStyle(Color.mantaWarning).padding(.horizontal, 8)
         }
-        DropdownList(options: list.rows, selection: list.selectedID, width: 382, searchPrompt: "モデルを検索",
-                     maximumListHeight: 218, submenus: list.submenus) { model in
+        DropdownList(options: list.rows, selection: list.selectedID, width: width, searchPrompt: "モデルを検索",
+                     fillsSpace: true, inlineDetails: true, submenus: list.submenus) { model in
           if list.submenus.contains(model) { focusedModel = model }
           else { select(model, nil) }
         }

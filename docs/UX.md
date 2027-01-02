@@ -55,6 +55,7 @@
 - 寸法の不一致や単色の画像はエラーになる。「差分を見る」の白い部分が異なる画素で、件数は `metrics.tsv` に残る。日時、書体、フォーカス、無効なボタンの色も差分に含まれるので、合否は操作への影響で判断する。
 - 原案がある標準表示に加えて、`compact`、`approval-large`、`approval-long`、`settings-long`、`appearance-chat-dark`、`sidebar-min`、`sidebar-max` を見る。狭い画面や大きい文字でも判断に必要な内容を読めるか、スクロール中も設定を閉じられるかを確認する。
 - `sidebar-material` と `sidebar-reduced` は半透明の選択と視覚効果を減らしたときの表示を確認する。背面の透け方やウィンドウの操作感は静止画だけでは分からない。
+- `model-picker` と `model-picker-compact` でモデル名と識別子を見比べ、`effort-picker` では Persistent まで確認する。`agent-compact` の入力欄に会話用の選択だけが表示され、`settings-agents` でワーカーの既定を変更できることを確認する。
 - `menu-accounts`、`menu-permissions`、`menu-projects`、`menu-memory`、`menu-calendar` で選択リストと日時入力の中身を照合する。`menu-search`、`menu-projects-missing`、`menu-memory-disabled`、`menu-replies`、`menu-calendar-invalid` で検索、担当外、実行中、承認待ち、無効な時刻を確認する。ポップオーバーの配置やキー操作は別途実機で確認する。
 - `search-long`、`search-none`、`search-error` は一時フォルダの履歴を検索してから描画する。該当語の前後、該当なし、読み込み失敗と再試行を区別する。
 - `outline`、`outline-day`、`history-middle`、`history-return` で日付、依頼、作業状況、出典、目次に戻る操作を確認する。`reply` と `quote-compact` で短い画面でも引用と送信先が見えるか比べる。

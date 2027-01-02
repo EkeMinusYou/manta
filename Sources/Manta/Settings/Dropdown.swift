@@ -74,6 +74,8 @@ struct DropdownButton<Content: View>: View {
   var provider: Provider?
   var symbol: String?
   var style = DropdownStyle.field
+  var edge = Edge.bottom
+  var onOpen: (() -> Void)?
   @ViewBuilder let content: (CGFloat) -> Content
   @State private var presented = false
   @State private var hovering = false
@@ -83,6 +85,7 @@ struct DropdownButton<Content: View>: View {
 
   var body: some View {
     Button {
+      if !presented { onOpen?() }
       presented.toggle()
     } label: {
       if style == .field {
@@ -108,7 +111,7 @@ struct DropdownButton<Content: View>: View {
     .accessibilityLabel(label).accessibilityValue(detail.map { value + " " + $0 } ?? value)
     .help(value.isEmpty ? label : value)
     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-    .mantaPopover(isPresented: $presented, arrowEdge: .bottom) {
+    .mantaPopover(isPresented: $presented, arrowEdge: edge) {
       content(width)
         .lineLimit(nil).foregroundStyle(Color.mantaInk).background(Color.mantaSurface)
         .presentationBackground(Color.mantaSurface)
@@ -174,7 +177,8 @@ struct DropdownList<Value: Hashable>: View {
   var width: CGFloat = 325
   var searchPrompt: String?
   var minimumRowHeight: CGFloat = 36
-  var maximumListHeight: CGFloat? = nil
+  var fillsSpace = false
+  var inlineDetails = false
   var submenus: Set<Value> = []
   let select: (Value) -> Void
 
@@ -185,7 +189,7 @@ struct DropdownList<Value: Hashable>: View {
   private var searchable: Bool { searchPrompt != nil || options.count > 8 }
   private func rowHeight(for option: Option) -> CGFloat {
     let title = max(36, 32 * CGFloat(display.uiScale) / 100)
-    return max(minimumRowHeight, title + (option.detail == nil ? 0 : 18))
+    return max(minimumRowHeight, title + (inlineDetails || option.detail == nil ? 0 : 18))
   }
 
   var body: some View {
@@ -210,7 +214,7 @@ struct DropdownList<Value: Hashable>: View {
             }
           }
         }
-        .frame(height: listHeight(choices.rows))
+        .frame(height: fillsSpace ? nil : listHeight(choices.rows))
         .scrollBounceBehavior(.basedOnSize)
         .overlay {
           if choices.rows.isEmpty {
@@ -250,13 +254,13 @@ struct DropdownList<Value: Hashable>: View {
   }
 
   private func listHeight(_ rows: [Option]) -> CGFloat {
-    if searchable { return maximumListHeight ?? 276 }
+    if searchable { return 276 }
     var height = CGFloat(max(0, rows.count - 1)) * 2
     for row in rows {
       height += rowHeight(for: row)
       if row.tone == .destructive && row != rows.first { height += 9 }
     }
-    return min(maximumListHeight ?? 310, max(minimumRowHeight, height))
+    return min(310, max(minimumRowHeight, height))
   }
 
   private func commit(_ choices: DropdownChoices<Value>) {
@@ -287,9 +291,13 @@ struct DropdownList<Value: Hashable>: View {
             .foregroundStyle(selected || option.tone != .normal ? color : Color.mantaMuted)
             .frame(width: 16).accessibilityHidden(true)
         }
-        VStack(alignment: .leading, spacing: 2) {
+        let labels = inlineDetails
+          ? AnyLayout(HStackLayout(spacing: 10))
+          : AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+        labels {
           Text(verbatim: option.title).font(display.ui(14, selected ? .semibold : .medium))
-            .foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(color).lineLimit(inlineDetails ? 1 : nil).truncationMode(.middle)
+            .fixedSize(horizontal: false, vertical: !inlineDetails).layoutPriority(1)
           if let detail = option.detail {
             Text(verbatim: detail).font(display.ui(12)).foregroundStyle(Color.mantaMuted)
               .lineLimit(1).truncationMode(.middle)

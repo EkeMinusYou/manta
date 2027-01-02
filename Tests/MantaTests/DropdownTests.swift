@@ -4,6 +4,20 @@ import Testing
 @testable import Manta
 
 struct DropdownTests {
+  @Test func agentMenuUsesSpaceAroundTheButtonOnItsOwnDisplay() {
+    let screen = CGRect(x: -1280, y: 200, width: 1280, height: 800)
+    let composer = AgentMenuPlacement(screen: screen, button: CGRect(x: -900, y: 260, width: 110, height: 26), zoom: 1)
+    #expect(composer.edge == .bottom)
+    #expect(composer.size == CGSize(width: 488, height: 534))
+    let settings = AgentMenuPlacement(screen: screen, button: CGRect(x: -500, y: 812, width: 210, height: 36), zoom: 1)
+    #expect(settings.edge == .top)
+    #expect(settings.size == composer.size)
+    let small = AgentMenuPlacement(screen: CGRect(x: 0, y: 0, width: 640, height: 640),
+                                   button: CGRect(x: 40, y: 52, width: 80, height: 28), zoom: 1.4)
+    #expect(small.size.width * 1.4 <= 600)
+    #expect(small.size.height * 1.4 <= 528)
+  }
+
   @Test func optionalDestinationIsARealSelectionAndMissingProjectsCannotBeChosen() {
     let a = Project(path: "/Work/client")
     let b = Project(path: "/Personal/client")

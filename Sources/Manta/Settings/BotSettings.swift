@@ -268,9 +268,9 @@ private struct ChoiceSettings: View {
       }
       if let account {
         SettingsLine(title: "モデル") {
-          DropdownButton(label: title + "のモデル", value: choice.modelLabel(account.provider), provider: account.provider) { _ in
+          AgentMenuButton(label: title + "のモデル", value: choice.modelLabel(account.provider), provider: account.provider) { size in
             AgentOptions(role: worker ? .worker : .conversation, current: choice,
-                         accounts: [account], fixedAccount: true) { selected in
+                         accounts: [account], fixedAccount: true, size: size) { selected in
               if choice.accountID == account.id { choice = selected }
             }
           }

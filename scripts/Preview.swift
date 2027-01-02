@@ -39,20 +39,36 @@ enum Preview {
         Bot(id: "sora", name: "ソラ", allowed: [work.id], main: Choice(accountID: work.id)),
         Bot(id: "haru", name: "ハル", allowed: [personal.id], main: choice),
       ], accounts: [personal, work], projects: projects, mainBotID: bot.id)
-    let exampleModels = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map {
-      AgentModel(id: $0, title: $0.uppercased(), isDefault: $0 == "gpt-6.3-astra", efforts: ["low", "medium", "high", "xhigh"])
+    let levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    let exampleModels = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
+                         "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.5"].map {
+      AgentModel(id: $0, title: $0.uppercased(), isDefault: $0 == "gpt-6.3-astra",
+                 efforts: $0 == "gpt-6.3-astra" ? levels : Array(levels.prefix(5)))
     }
     let exampleChoice = Choice(accountID: personal.id, model: "gpt-6.2-sol", effort: "high")
-    try render(AgentOptions(role: .conversation, current: exampleChoice, accounts: [personal, work],
-                            preview: exampleModels, select: { _ in }), store, "model-picker", 398, 428, dark: true)
-    try render(AgentOptions(role: .conversation, current: exampleChoice, accounts: [personal, work],
-                            preview: exampleModels, previewEffort: exampleChoice.model, select: { _ in }), store,
-               "effort-picker", 398, 446, dark: true)
+    let agy = Account(provider: .agy, name: "personal@example.com")
+    let agyModels = [
+      ("gemini-4-neon", "Gemini Neon"), ("gemini-4-carbon", "Gemini Carbon"),
+      ("gemini-helium", "Gemini Helium"), ("gemini-4-hydrogen", "Gemini Hydrogen"),
+      ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"), ("gemini-pro-orchestrator", "Orchestrator"),
+      ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5")
+    ].map { AgentModel(id: $0.0, title: $0.1, efforts: $0.0.contains("orchestrator") ? [] : ["low", "high"]) }
+    let full = AgentMenuPlacement().size
+    let compact = CGSize(width: 390, height: 412)
+    for (name, size) in [("model-picker", full), ("model-picker-compact", compact)] {
+      try render(AgentOptions(role: .conversation, current: Choice(accountID: agy.id), accounts: [personal, agy],
+                              size: size, preview: agyModels, select: { _ in }), store, name,
+                 size.width, size.height, dark: size == full)
+    }
+    let astra = Choice(accountID: personal.id, model: "gpt-6.3-astra", effort: "high")
+    try render(AgentOptions(role: .conversation, current: astra, accounts: [personal, work],
+                            preview: exampleModels, previewEffort: astra.model, select: { _ in }), store,
+               "effort-picker", full.width, full.height, dark: true)
     try render(HStack(spacing: 18) {
       ForEach(Provider.allCases) { provider in AgentIcon(provider: provider, size: 24) }
     }, store, "agent-icons", 210, 64)
-    try render(AgentOptions(role: .worker, current: exampleChoice, accounts: [personal, work],
-                            inherits: true, preview: exampleModels, select: { _ in }), store, "worker-picker", 398, 468)
+    try render(AgentOptions(role: .worker, current: exampleChoice, accounts: [personal], fixedAccount: true,
+                            preview: exampleModels, select: { _ in }), store, "worker-picker", full.width, full.height)
     try profileExamples(home: home.appendingPathComponent("profile"), bot: bot, account: personal)
     try teamExamples(home: home.appendingPathComponent("team"))
     store.selected = bot.id
