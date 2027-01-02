@@ -8,13 +8,14 @@ struct WorkRequest: View {
   @State var selected = Set<String>()
   @State var chosen: String?
   @State private var continuous = false
+  @State private var override: Choice?
   @State private var creatingBot = false
   private var owner: String { chosen ?? store.bot?.id ?? store.mainBotID }
   @FocusState private var focused: Bool
 
   private var account: Account? {
     guard let bot = store.bots.first(where: { $0.id == owner }) else { return nil }
-    let id = (continuous ? bot.main : bot.workerChoice).accountID
+    let id = (continuous ? bot.main : override ?? bot.workerChoice).accountID
     return store.accounts.first { $0.id == id && bot.allowed.contains(id) }
   }
 
@@ -30,9 +31,16 @@ struct WorkRequest: View {
       HStack {
         Text("新規タスク").font(display.ui(19, .bold)).fixedSize()
         Spacer()
-        Text(account?.label ?? "アカウント未設定").font(display.ui(13))
-          .foregroundStyle(Color.mantaMuted).lineLimit(1).truncationMode(.middle)
-          .help(account?.label ?? "Bot の設定でアカウントを選んでください。")
+        if !continuous, let bot = store.library.conversation(owner), account != nil {
+          AgentPicker(bot: bot, role: .task, current: override ?? bot.workerChoice,
+                      automaticTask: override == nil && bot.automaticWorker) {
+            override = $0.accountID.isEmpty ? nil : $0
+          }
+        } else {
+          Text(account?.label ?? "アカウント未設定").font(display.ui(13))
+            .foregroundStyle(Color.mantaMuted).lineLimit(1).truncationMode(.middle)
+            .help(account?.label ?? "Bot の設定でアカウントを選んでください。")
+        }
       }.frame(minHeight: 30)
       HStack {
         Segments(label: "実行方法", selection: $continuous, items: [(false, "通常"), (true, "達成まで継続")])
@@ -47,6 +55,7 @@ struct WorkRequest: View {
       }.padding(.top, 12)
       if chooseOwner {
         ChoiceMenu(label: "担当する Bot", selection: Binding(get: { owner }, set: { id in
+          override = nil
           chosen = id
           selected = [taskFolderID]
         }), options: [.init("", "担当を選択")] + store.bots.map {
@@ -122,7 +131,8 @@ struct WorkRequest: View {
         }
           .mantaButtonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         if ready {
-          Button("タスク開始") {
+          Button(!continuous && override == nil && store.library.conversation(owner)?.automaticWorker == true
+                 && (store.library.conversation(owner)?.allowed.count ?? 0) > 1 ? "選定を依頼" : "タスク開始") {
             let started: Bool
             if continuous, let bot = store.library.conversation(owner) {
               started = store.attempt {
@@ -133,7 +143,7 @@ struct WorkRequest: View {
                 try store.startGoal(request, bot: bot, projects: selected == [taskFolderID] ? [.taskFolder] : targets)
               }
             } else {
-              started = store.requestWork(request, projectIDs: selected, for: owner)
+              started = store.requestWork(request, projectIDs: selected, for: owner, worker: override)
             }
             if started {
               if store.draft == request && store.reply == nil { store.draft = "" }

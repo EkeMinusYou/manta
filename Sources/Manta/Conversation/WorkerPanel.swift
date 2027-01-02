@@ -269,6 +269,10 @@ private struct WorkerCard: View {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
       }.mantaButtonStyle(.manta(.link))
     }
+    if let decision = job.workerDecision {
+      Text("選定理由　" + decision.reason).font(display.ui(13))
+      Text("次回の基準　" + decision.rule).font(display.ui(13))
+    }
     if !job.choice.model.isEmpty { Text("モデル　" + job.choice.model).font(display.ui(13)) }
     if !job.choice.mode.isEmpty { Text("権限　" + job.choice.mode).font(display.ui(13)) }
     HStack {

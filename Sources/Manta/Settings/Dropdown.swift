@@ -169,6 +169,7 @@ struct DropdownList<Value: Hashable>: View {
   var width: CGFloat = 325
   var searchPrompt: String?
   var minimumRowHeight: CGFloat = 36
+  var maximumListHeight: CGFloat = 276
   let select: (Value) -> Void
 
   @State private var query = ""
@@ -243,7 +244,7 @@ struct DropdownList<Value: Hashable>: View {
   }
 
   private func listHeight(_ rows: [Option]) -> CGFloat {
-    if searchable { return 276 }
+    if searchable { return maximumListHeight }
     var height = CGFloat(max(0, rows.count - 1)) * 2
     for row in rows {
       height += rowHeight(for: row)

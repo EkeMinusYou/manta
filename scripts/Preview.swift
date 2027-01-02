@@ -39,6 +39,14 @@ enum Preview {
         Bot(id: "sora", name: "ソラ", allowed: [work.id], main: Choice(accountID: work.id)),
         Bot(id: "haru", name: "ハル", allowed: [personal.id], main: choice),
       ], accounts: [personal, work], projects: projects, mainBotID: bot.id)
+    let exampleModels = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map {
+      AgentModel(id: $0, title: $0.uppercased(), isDefault: $0 == "gpt-6.3-astra")
+    }
+    let exampleChoice = Choice(accountID: personal.id, model: "gpt-6.2-sol")
+    try render(AgentOptions(role: .conversation, current: exampleChoice, accounts: [personal, work],
+                            preview: exampleModels, select: { _ in }), store, "model-picker", 398, 428, dark: true)
+    try render(AgentOptions(role: .worker, current: exampleChoice, accounts: [personal, work],
+                            inherits: true, preview: exampleModels, select: { _ in }), store, "worker-picker", 398, 468)
     try profileExamples(home: home.appendingPathComponent("profile"), bot: bot, account: personal)
     try teamExamples(home: home.appendingPathComponent("team"))
     store.selected = bot.id
@@ -326,6 +334,23 @@ enum Preview {
     turn.recordToolActivity("開始  表示テストを実行中")
     store.turns[web.id] = turn
     try render(ContentView(), store, "conversation", 1280, 820)
+    let original = store.library
+    store.library.bots[0].allowed.append(work.id)
+    store.library.bots[0].main = exampleChoice
+    store.library.bots[0].worker = Choice(accountID: work.id, model: "claude-sonnet-4-6")
+    try render(ContentView(), store, "agent-compact", 860, 600, dark: true)
+    var task = Job(botID: bot.id, project: projects[0], choice: store.library.bots[0].workerChoice,
+                   prompt: "入力中の表示を確認して、テストを追加してください。")
+    task.workerDecision = WorkerDecision(reason: "画面の挙動とテストをまとめて確認できるため。", rule: "表示の不具合は再現テストを追加できる担当に任せる。")
+    store.library.bots[0].worker = Choice()
+    try render(WorkRequest(request: "画面の挙動を確認して", selected: [projects[0].id]), store, "agent-task", 500, 558)
+    let proposal = Approval(botID: bot.id, detail: "テスト", options: ["タスク開始", "拒否"], action: .worker(task))
+    let savedPending = store.pending
+    store.pending = [proposal]
+    try render(TaskProposalEditor(first: proposal), store, "agent-proposal", 520, 468)
+    try render(ContentView(), store, "agent-reason", 860, 600, dark: true)
+    store.pending = savedPending
+    store.library = original
     try render(ContentView(), store, "compact", 860, 600, dark: true)
     try render(
       ContentView(detail: .work, focusedJobID: web.id), store, "work-log", 1280, 920, dark: true)
@@ -576,7 +601,11 @@ enum Preview {
     try render(SettingsView(), store, "settings", 1120, 740)
     try render(SettingsView(), store, "settings-wide", 1720, 920)
     store.settingsBotTab = .agents
+    var routed = Job(botID: store.library.bots[0].id, project: .taskFolder, choice: store.library.bots[0].main, prompt: "テスト")
+    routed.workerDecision = WorkerDecision(reason: "テストが必要なため。", rule: "複数のファイルに及ぶ修正は、テストを実行できる担当に任せる。")
+    store.library.jobs.insert(routed, at: 0)
     try render(SettingsView(), store, "settings-agents", 1120, 740)
+    store.library.jobs.removeFirst()
     store.settingsBotTab = .projects
     try render(SettingsView(), store, "settings-projects", 1120, 740)
     store.settingsBotTab = .memory

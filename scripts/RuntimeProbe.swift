@@ -22,7 +22,11 @@ enum RuntimeProbe {
         if process.isRunning { process.terminate() }
       }
       try CodexAuthentication.initialize(wire, authentication: nil)
-      print("Initialized the installed Codex CLI with an empty account.")
+      let account = Account(provider: .codex, name: "catalog")
+      try FileManager.default.createDirectory(at: AgentRun.accountDirectory(account, home: base),
+                                              withIntermediateDirectories: true)
+      let models = try ModelCatalog.read(account, home: base, executable: URL(fileURLWithPath: args[2]))
+      print("Initialized the installed Codex CLI and listed \(models.count) models with an empty account.")
       return
     }
     if args[1] == "--manta-runtime" {
@@ -40,6 +44,12 @@ enum RuntimeProbe {
       guard store.setChatChoice(account.chatDefault) else {
         throw MantaError(store.error ?? "Account")
       }
+      guard let bot = store.mainBot else { throw MantaError("Missing main bot") }
+      var selected = bot.main
+      selected.model = "gpt-5.4"
+      guard store.changeAgent(store.agentChange(bot, role: .conversation, choice: selected)),
+        store.mainBot?.main == selected, store.mainBot?.workerChoice == selected
+      else { throw MantaError(store.error ?? "Agent selection") }
       guard var other = store.addBot("Memory fixture", open: false), other.upkeepDays == 1,
         try store.history(other.id).inferenceEnabled() else { throw MantaError("Memory defaults") }
       other.upkeepDays = 0

@@ -5,6 +5,8 @@ enum RuntimeCommand: Codable {
   case sendNext(String, UUID)
   case discardQueued(UUID)
   case requestWork(String, Set<String>, String?)
+  case requestWithWorker(String, Set<String>, Bot, Choice)
+  case changeAgent(AgentChange)
   case followUp(String, String)
   case answer(UUID, Int?)
   case cancel(String)
@@ -13,6 +15,7 @@ enum RuntimeCommand: Codable {
   case controlTask(String, String, String)
   case stopWork(String)
   case confirmProposals([UUID], [UUID: String], Bool)
+  case confirmWorkers([UUID], [UUID: String], Bool, [UUID: Choice])
   case requestDelegation([Bot], String)
   case confirmDelegation(UUID, String)
   case stopDelegation(Delegation, String)
@@ -70,6 +73,10 @@ extension Store {
       guard outbox[id]?.first?.id == ticket else { return false }
       sendNext(id)
     case .discardQueued(let id): discardQueued(id)
+    case .changeAgent(let change): return changeAgent(change)
+    case .requestWithWorker(let request, let projects, let expected, let choice):
+      guard library.conversation(expected.id) == expected else { throw MantaError("担当の設定が変わりました。選び直してください。") }
+      return requestWork(request, projectIDs: projects, for: expected.id, worker: choice)
     case .requestWork(let request, let projectIDs, let owner):
       return requestWork(request, projectIDs: projectIDs, for: owner)
     case .followUp(let id, let text): followUp(id, text)
@@ -84,6 +91,10 @@ extension Store {
     case .controlTask(let key, let action, let instruction):
       try controlTask(key, action, instruction: instruction)
     case .stopWork(let key): stopWork(key)
+    case .confirmWorkers(let ids, let edits, let continuous, let workers):
+      let rows = ids.compactMap { id in pending.first { $0.id == id } }
+      guard rows.count == ids.count else { return false }
+      try confirmProposals(rows, edits: edits, continuous: continuous, workers: workers)
     case .confirmProposals(let ids, let edits, let continuous):
       let rows = ids.compactMap { id in pending.first { $0.id == id } }
       guard rows.count == ids.count else { return false }

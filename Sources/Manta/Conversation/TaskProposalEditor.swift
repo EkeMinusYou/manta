@@ -7,6 +7,7 @@ struct TaskProposalEditor: View {
   let first: Approval
   @State private var edits: [UUID: String] = [:]
   @State private var continuous = false
+  @State private var workers: [UUID: Choice] = [:]
 
   private var proposals: [Approval] {
     store.pending.filter {
@@ -31,7 +32,19 @@ struct TaskProposalEditor: View {
             if let job = row.proposal {
               Text(job.project.isTaskFolder ? "プロジェクトなし" : job.project.path)
                 .font(display.ui(14, .semibold)).textSelection(.enabled)
-              DeskNote([job.choice.accountID, job.choice.model, job.choice.mode].filter { !$0.isEmpty }.joined(separator: " · "))
+              let selected = workers[row.id] ?? job.choice
+              if row.scheduled == nil, let bot = store.library.conversation(job.botID) {
+                HStack {
+                  Text("ワーカー").font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+                  AgentPicker(bot: bot, role: .task, current: selected, original: job.choice) { workers[row.id] = $0 }
+                  if !selected.mode.isEmpty { DeskNote(selected.mode) }
+                }
+              } else {
+                DeskNote([selected.accountID, selected.model, selected.mode].filter { !$0.isEmpty }.joined(separator: " · "))
+              }
+              if selected == job.choice, let decision = job.workerDecision {
+                DeskNote("選定理由　" + decision.reason + "\n次回の基準　" + decision.rule)
+              }
               TextField("渡す内容", text: Binding(get: { edits[row.id] ?? job.prompt },
                 set: { edits[row.id] = $0 }), axis: .vertical)
                 .lineLimit(2...5).textFieldStyle(.plain).fieldBorder()
@@ -39,13 +52,13 @@ struct TaskProposalEditor: View {
             }
           }
         }
-      }.frame(height: rows.count > 1 ? 290 : 170)
+      }.frame(height: rows.count > 1 ? 310 : 190)
       DeskNote("Git は個別の worktree、通常のフォルダは直接編集します。")
       HStack {
         Spacer()
         Button("戻る") { dismiss() }.mantaButtonStyle(.manta(.plain))
         Button("タスク開始") {
-          if store.attempt({ try store.confirmProposals(rows, edits: edits, continuous: continuous && canContinue) }) {
+          if store.attempt({ try store.confirmProposals(rows, edits: edits, continuous: continuous && canContinue, workers: workers) }) {
             dismiss()
           }
         }.mantaButtonStyle(.manta(.primary))
@@ -56,19 +69,31 @@ struct TaskProposalEditor: View {
 }
 
 extension Store {
-  func confirmProposals(_ rows: [Approval], edits: [UUID: String], continuous: Bool) throws {
+  func confirmProposals(_ rows: [Approval], edits: [UUID: String], continuous: Bool,
+                        workers: [UUID: Choice] = [:]) throws {
+    if runtime != nil, !workers.isEmpty {
+      try invoke(.confirmWorkers(rows.map(\.id), edits, continuous, workers))
+      return
+    }
     if runtime != nil { try invoke(.confirmProposals(rows.map(\.id), edits, continuous)); return }
     guard let first = rows.first, let bot = library.conversation(first.botID) else {
       throw MantaError("担当を確認してください。")
     }
     let jobs = try rows.map { row -> Job in
       guard row.workID == first.workID, row.botID == first.botID,
-            var job = pending.first(where: { $0.id == row.id })?.proposal,
+            let item = pending.first(where: { $0.id == row.id }), var job = item.proposal,
             job.botID == bot.id, canAssign(job.project, to: bot.id) else {
         throw MantaError("担当またはプロジェクトが変わりました。")
       }
+      if let choice = workers[row.id] {
+        guard item.scheduled == nil else { throw MantaError("予約の実行先は変更できません。") }
+        try checkSelection(choice, role: .task, bot: bot, original: job.choice)
+        if job.choice != choice { job.workerDecision = nil }
+        job.choice = choice
+      }
       _ = try library.account(job.choice, for: bot.id, home: home)
       job.prompt = (edits[row.id] ?? job.prompt).trimmingCharacters(in: .whitespacesAndNewlines)
+      if job.prompt != item.proposal?.prompt { job.workerDecision = nil }
       guard !job.prompt.isEmpty else { throw MantaError("渡す内容を入力してください。") }
       return job
     }

@@ -55,6 +55,7 @@ struct Turn {
   var memoryContext: MemoryContext?
   var replyToChat: String?
   var assignment: SpecialistRun?
+  var workerPlan: WorkerPlan?
   var executionKey: String { goalID.map { "goal/" + $0 } ?? assignment?.key ?? jobID ?? botID }
   var reply: MessageReply?
   var sendAfterCancel = false
@@ -191,6 +192,9 @@ struct Directive: Codable {
   var project: String?
   var delegate: String?
   var worker: Bool?
+  var workerReason: String?
+  var workerRule: String?
+  var workerIndex: Int?
   var task: String?
   var account: String?
   var model: String?
@@ -236,7 +240,7 @@ extension Turn {
   func parse() -> (String, [Directive]) {
     var commands = [Directive]()
     let text = output.components(separatedBy: "\n").filter { line in
-      guard line.hasPrefix(prefix), commands.count < 12,
+      guard line.hasPrefix(prefix), commands.count < (workerPlan.map { $0.targets.count + 1 } ?? 12),
         let directive = try? JSONDecoder().decode(
           Directive.self, from: Data(line.dropFirst(prefix.count).utf8))
       else { return true }
@@ -261,7 +265,7 @@ extension Turn {
 
   func prompt(bot: Bot, history: History, projects: [Project], context: String,
               shared: ProfileKnowledge = ProfileKnowledge(), deliveries: Set<String> = [],
-              specialists: [Bot] = []) throws -> String {
+              specialists: [Bot] = [], workerHistory: [Job] = []) throws -> String {
     var memory = try memoryContext ?? MemoryContext(history.memorySnapshot())
     if memoryContext == nil { memory.prepare(request: request, projects: projects, worker: assignment != nil) }
     let workerOptions = """
@@ -270,7 +274,8 @@ extension Turn {
       Reserve Manta workers for project access, separate checkouts, independent or background work, or an explicitly requested account/model. Do not create a worker just to split a quick check.
       \(prefix){"project":"exact registered path","task":"specific requested work"}
       \(prefix){"worker":true,"task":"independent task such as research without repository access"}
-      Each worker needs a separate line. The user confirms each proposal before launch. Never claim it ran before the result. Optional account and model keys can override the default worker only on request. Allowed account IDs: \(bot.allowed).
+      Each worker needs a separate line. The user confirms each proposal before launch. Never claim it ran before the result. Use Manta's instructions here for dispatch, approvals and results. Never launch workers through a separate orchestration CLI.
+      \(bot.workerGuidance(jobs: workerHistory, scheduled: scheduled != nil))
       Registered paths:
       \(projects.map(\.path).joined(separator: "\n"))
       """

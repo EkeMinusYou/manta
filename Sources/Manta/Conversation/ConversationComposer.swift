@@ -139,6 +139,7 @@ struct ConversationComposer: View {
           : store.busy ? "Return で追加指示（非対応時は送信待ち）、⌘Return で次の依頼、⇧Return で改行、Esc で中断"
           : "Return または ⌘Return で送信、⇧Return で改行")
       }
+      ComposerAgents(bot: bot).id(bot.id).padding(.top, -6)
     }
     .padding(.horizontal, 16).padding(.vertical, compact ? 10 : 15)
     .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 17))

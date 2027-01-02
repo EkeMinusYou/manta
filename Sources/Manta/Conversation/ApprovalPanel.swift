@@ -65,6 +65,9 @@ struct ApprovalPanel: View {
       }
       Text(context).foregroundStyle(Color.mantaMuted).font(display.ui(13, .medium))
         .lineLimit(1).truncationMode(.middle).help(context)
+      if let reason = item.proposal?.workerDecision?.reason {
+        Text("選定理由　" + reason).font(display.ui(13)).lineLimit(2).help(reason)
+      }
       let body = Text(verbatim: summary)
         .font(item.proposal == nil ? display.monospace : display.ui(14))
         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)

@@ -111,10 +111,7 @@ struct BotSettings: View {
 
   private func accountRow(_ account: Account) -> some View {
     let conversation = configuration.main.accountID == account.id
-    let workerID =
-      configuration.worker.accountID.isEmpty
-      ? configuration.main.accountID : configuration.worker.accountID
-    let worker = workerID == account.id
+    let worker = configuration.worker.accountID == account.id
     return Toggle(isOn: allowed(account.id)) {
       HStack(spacing: 16) {
         VStack(alignment: .leading, spacing: 4) {
@@ -150,7 +147,7 @@ struct BotSettings: View {
       Hairline().padding(.vertical, 26)
       ChoiceSettings(
         role: .worker, choice: $configuration.worker, accounts: permitted,
-        inherited: permitted.first { $0.id == configuration.main.accountID }
+        recent: store.jobsForRouting(configuration)
       )
     }
   }
@@ -233,14 +230,14 @@ private struct ChoiceSettings: View {
   let role: Role
   @Binding var choice: Choice
   let accounts: [Account]
-  var inherited: Account?
+  var recent: [Job] = []
   private var account: Account? { accounts.first { $0.id == choice.accountID } }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       let title = role.rawValue
       let worker = role == .worker
-      let fallback = worker ? "会話と同じ" : "未設定"
+      let fallback = worker ? "Bot に任せる" : "未設定"
       Text(title).font(display.ui(17, .bold))
         .accessibilityAddTraits(.isHeader).padding(.bottom, 9)
       SettingsLine(title: "アカウント") {
@@ -249,20 +246,33 @@ private struct ChoiceSettings: View {
           options: [.init("", fallback)] + accounts.map(DropdownOption.account))
           .disabled(accounts.isEmpty)
       }
-      if worker, account == nil, let inherited {
+      if worker, account == nil {
         SettingsLine(title: "") {
-          Text("\(inherited.label) のモデルと権限を引き継ぎます。")
+          Text("許可したエージェントから作業ごとに選びます。承認した選定基準を次の依頼に活かします。")
             .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
+      if worker, account == nil, !recent.isEmpty {
+        SettingsLine(title: "最近の選定基準") {
+          VStack(alignment: .leading, spacing: 8) {
+            ForEach(recent) { job in
+              if let rule = job.workerDecision?.rule {
+                Text((accounts.first { $0.id == job.choice.accountID }?.provider.title ?? "") + " · " + rule)
+                  .font(display.ui(13)).fixedSize(horizontal: false, vertical: true)
+              }
+            }
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
       if let account {
         SettingsLine(title: "モデル") {
-          let hint = account.provider == .go ? "opencode-go/kimi-k3" : "既定のモデル"
-          TextField(
-            "モデル", text: $choice.model, prompt: Text(hint).foregroundStyle(Color.mantaMuted)
-          )
-          .modifier(MantaField()).accessibilityLabel(title + "のモデル")
+          DropdownButton(label: title + "のモデル", value: choice.modelLabel(account.provider)) { _ in
+            AgentOptions(role: worker ? .worker : .conversation, current: choice,
+                         accounts: [account], fixedAccount: true) { selected in
+              if choice.accountID == account.id { choice.model = selected.model }
+            }
+          }
         }
         SettingsLine(title: "権限") {
           ChoiceMenu(
@@ -283,6 +293,7 @@ private struct ChoiceSettings: View {
       set: { value in
         if !value.isEmpty, accounts.first(where: { $0.id == value })?.provider == account?.provider
         {
+          if choice.accountID != value { choice.model = "" }
           choice.accountID = value
         } else {
           choice = Choice(accountID: value)
