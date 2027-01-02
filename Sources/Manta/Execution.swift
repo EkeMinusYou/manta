@@ -797,7 +797,7 @@ extension Store {
     let rationale = decision.map { "\n選定理由　\($0.reason)\n次回の基準　\($0.rule)" } ?? ""
     return Approval(
       botID: id, jobID: nil,
-      detail: "\(project.isTaskFolder ? project.name : path)\n\(choice.accountID) · \(choice.model) · \(choice.mode)\(rationale)\n\(task)",
+      detail: "\(project.isTaskFolder ? project.name : path)\n\(choice.accountID) · \(choice.modelDescription) · \(choice.mode)\(rationale)\n\(task)",
       options: ["タスク開始", "拒否"], scheduled: scheduled, action: .worker(job))
   }
 }

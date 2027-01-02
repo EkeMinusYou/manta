@@ -6,18 +6,20 @@ struct DropdownOption<Value: Hashable>: Identifiable, Equatable {
   let id: Value
   let title: String
   let symbol: String?
+  let provider: Provider?
   let detail: String?
   let tone: Tone
   let enabled: Bool
   let fontSample: String?
 
   init(
-    _ id: Value, _ title: String, symbol: String? = nil, detail: String? = nil,
+    _ id: Value, _ title: String, symbol: String? = nil, provider: Provider? = nil, detail: String? = nil,
     tone: Tone = .normal, enabled: Bool = true, fontSample: String? = nil
   ) {
     self.id = id
     self.title = title
     self.symbol = symbol
+    self.provider = provider
     self.detail = detail
     self.tone = tone
     self.enabled = enabled
@@ -28,7 +30,7 @@ struct DropdownOption<Value: Hashable>: Identifiable, Equatable {
 }
 
 extension DropdownOption where Value == String {
-  static func account(_ account: Account) -> Self { .init(account.id, account.label) }
+  static func account(_ account: Account) -> Self { .init(account.id, account.label, provider: account.provider) }
 }
 
 struct DropdownChoices<Value: Hashable> {
@@ -69,6 +71,7 @@ struct DropdownButton<Content: View>: View {
   let label: String
   let value: String
   var detail: String?
+  var provider: Provider?
   var symbol: String?
   var style = DropdownStyle.field
   @ViewBuilder let content: (CGFloat) -> Content
@@ -119,7 +122,8 @@ struct DropdownButton<Content: View>: View {
         Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
           .foregroundStyle(presented ? display.accent.ink : Color.mantaMuted)
       } else {
-        if let symbol {
+        if let provider { AgentIcon(provider: provider) }
+        else if let symbol {
           Image(systemName: symbol).font(display.ui(14, .medium))
             .foregroundStyle(style == .field ? Color.mantaMuted : ink)
         }
@@ -150,7 +154,8 @@ struct ChoiceMenu<Value: Hashable>: View {
 
   var body: some View {
     let title = value ?? options.first(where: { $0.id == selection })?.title ?? "選んでください"
-    DropdownButton(label: label, value: title, symbol: symbol, style: style) { width in
+    DropdownButton(label: label, value: title,
+                   provider: options.first(where: { $0.id == selection })?.provider, symbol: symbol, style: style) { width in
       DropdownList(options: options, selection: .some(selection), width: max(width, 300)) {
         selection = $0
       }
@@ -169,7 +174,8 @@ struct DropdownList<Value: Hashable>: View {
   var width: CGFloat = 325
   var searchPrompt: String?
   var minimumRowHeight: CGFloat = 36
-  var maximumListHeight: CGFloat = 276
+  var maximumListHeight: CGFloat? = nil
+  var submenus: Set<Value> = []
   let select: (Value) -> Void
 
   @State private var query = ""
@@ -244,13 +250,13 @@ struct DropdownList<Value: Hashable>: View {
   }
 
   private func listHeight(_ rows: [Option]) -> CGFloat {
-    if searchable { return maximumListHeight }
+    if searchable { return maximumListHeight ?? 276 }
     var height = CGFloat(max(0, rows.count - 1)) * 2
     for row in rows {
       height += rowHeight(for: row)
       if row.tone == .destructive && row != rows.first { height += 9 }
     }
-    return min(310, max(minimumRowHeight, height))
+    return min(maximumListHeight ?? 310, max(minimumRowHeight, height))
   }
 
   private func commit(_ choices: DropdownChoices<Value>) {
@@ -261,7 +267,7 @@ struct DropdownList<Value: Hashable>: View {
 
   private func choose(_ option: Option) {
     guard option.enabled, options.contains(option) else { return }
-    dismiss()
+    if !submenus.contains(option.id) { dismiss() }
     select(option.id)
   }
 
@@ -275,7 +281,8 @@ struct DropdownList<Value: Hashable>: View {
       choose(option)
     } label: {
       HStack(spacing: 10) {
-        if let symbol = option.symbol {
+        if let provider = option.provider { AgentIcon(provider: provider) }
+        else if let symbol = option.symbol {
           Image(systemName: symbol).font(.system(size: 14, weight: .medium))
             .foregroundStyle(selected || option.tone != .normal ? color : Color.mantaMuted)
             .frame(width: 16).accessibilityHidden(true)
@@ -291,6 +298,10 @@ struct DropdownList<Value: Hashable>: View {
         Spacer(minLength: 0)
         if let family = option.fontSample {
           Text("Aa").font(.custom(family, fixedSize: 15)).accessibilityHidden(true)
+        }
+        if submenus.contains(option.id) {
+          Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.mantaMuted)
         }
         if selected {
           Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))

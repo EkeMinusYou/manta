@@ -14,7 +14,7 @@ struct ApprovalPanel: View {
     let owner = store.library.conversation(item.botID)
     let choice = job?.choice ?? owner?.main
     let account = store.accounts.first { $0.id == choice?.accountID }
-    return [job?.project.name ?? owner?.name, account?.label, choice?.model, choice?.mode]
+    return [job?.project.name ?? owner?.name, account?.label, choice?.modelDescription, choice?.mode]
       .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  ")
   }
 

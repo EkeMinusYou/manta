@@ -16,6 +16,7 @@ bin=$(swift build -c release --show-bin-path)
 app=dist/Manta.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Prism"
 install -m 755 "$bin/Manta" "$app/Contents/MacOS/Manta"
+ditto Sources/Manta/Conversation/AgentIcons "$app/Contents/Resources/AgentIcons"
 install -m 644 Assets/Manta.icns "$app/Contents/Resources/Manta.icns"
 install -m 644 Sources/Manta/Syntax/Prism/{prism.min.js,LICENSE} "$app/Contents/Resources/Prism/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -27,8 +28,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>Manta.icns</string>
   <key>CFBundleIdentifier</key><string>com.ekeminusyou.manta</string>
   <key>CFBundleExecutable</key><string>Manta</string>
-  <key>CFBundleVersion</key><string>53</string>
-  <key>CFBundleShortVersionString</key><string>0.8.40</string>
+  <key>CFBundleVersion</key><string>54</string>
+  <key>CFBundleShortVersionString</key><string>0.8.41</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleDevelopmentRegion</key><string>ja</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>

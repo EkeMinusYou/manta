@@ -114,6 +114,7 @@ struct BotSettings: View {
     let worker = configuration.worker.accountID == account.id
     return Toggle(isOn: allowed(account.id)) {
       HStack(spacing: 16) {
+        AgentIcon(provider: account.provider, size: 20)
         VStack(alignment: .leading, spacing: 4) {
           Text(account.provider.title).font(display.ui(15, .semibold)).lineLimit(1)
           Text(verbatim: account.link?.label ?? account.name).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
@@ -267,10 +268,10 @@ private struct ChoiceSettings: View {
       }
       if let account {
         SettingsLine(title: "モデル") {
-          DropdownButton(label: title + "のモデル", value: choice.modelLabel(account.provider)) { _ in
+          DropdownButton(label: title + "のモデル", value: choice.modelLabel(account.provider), provider: account.provider) { _ in
             AgentOptions(role: worker ? .worker : .conversation, current: choice,
                          accounts: [account], fixedAccount: true) { selected in
-              if choice.accountID == account.id { choice.model = selected.model }
+              if choice.accountID == account.id { choice = selected }
             }
           }
         }
@@ -293,7 +294,10 @@ private struct ChoiceSettings: View {
       set: { value in
         if !value.isEmpty, accounts.first(where: { $0.id == value })?.provider == account?.provider
         {
-          if choice.accountID != value { choice.model = "" }
+          if choice.accountID != value {
+            choice.model = ""
+            choice.effort = nil
+          }
           choice.accountID = value
         } else {
           choice = Choice(accountID: value)

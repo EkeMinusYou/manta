@@ -273,7 +273,7 @@ private struct WorkerCard: View {
       Text("選定理由　" + decision.reason).font(display.ui(13))
       Text("次回の基準　" + decision.rule).font(display.ui(13))
     }
-    if !job.choice.model.isEmpty { Text("モデル　" + job.choice.model).font(display.ui(13)) }
+    if !job.choice.modelDescription.isEmpty { Text("モデル　" + job.choice.modelDescription).font(display.ui(13)) }
     if !job.choice.mode.isEmpty { Text("権限　" + job.choice.mode).font(display.ui(13)) }
     HStack {
       Text("作業ログ").font(display.ui(14, .bold))

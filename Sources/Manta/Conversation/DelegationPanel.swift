@@ -17,7 +17,7 @@ struct DelegationPanel: View {
     let sender = store.library.conversation(approval.botID)?.name ?? "依頼元"
     let choice = delegation.choice
     let account = store.accounts.first { $0.id == choice.accountID }
-    return ["\(sender) から", account?.label ?? choice.accountID, choice.model,
+    return ["\(sender) から", account?.label ?? choice.accountID, choice.modelDescription,
             choice.mode.isEmpty ? "標準権限" : choice.mode]
       .filter { !$0.isEmpty }.joined(separator: "  /  ")
   }

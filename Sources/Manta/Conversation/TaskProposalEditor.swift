@@ -40,7 +40,7 @@ struct TaskProposalEditor: View {
                   if !selected.mode.isEmpty { DeskNote(selected.mode) }
                 }
               } else {
-                DeskNote([selected.accountID, selected.model, selected.mode].filter { !$0.isEmpty }.joined(separator: " · "))
+                DeskNote([selected.accountID, selected.modelDescription, selected.mode].filter { !$0.isEmpty }.joined(separator: " · "))
               }
               if selected == job.choice, let decision = job.workerDecision {
                 DeskNote("選定理由　" + decision.reason + "\n次回の基準　" + decision.rule)

@@ -122,6 +122,7 @@ struct UsageBar: View {
       selected = summary.account
     } label: {
       HStack(spacing: 10) {
+        AgentIcon(provider: summary.account.provider, size: 14)
         Text(summary.account.usageLabel(in: accounts)).truncationMode(.middle).frame(maxWidth: 160)
         if let status = summary.status {
           Text(status).foregroundStyle(Color.mantaWarning)
@@ -150,6 +151,7 @@ struct UsageBar: View {
           selected = summary.account
         } label: {
           HStack(spacing: detailed ? 15 : format == .short ? 6 : 9) {
+            AgentIcon(provider: summary.account.provider, size: 14)
             Text(summary.account.usageLabel(in: accounts))
               .font(display.ui(12, .semibold))
               .frame(maxWidth: detailed ? 200 : 155, alignment: .leading)

@@ -153,7 +153,8 @@ struct AccountSettings: View {
     let users = store.botsUsing(account).map(\.name)
     let subtitle = users.isEmpty ? "利用を許可した Bot はありません" : users.joined(separator: "、") + " に許可"
     return HStack(spacing: 13) {
-      SettingsIcon(systemName: "key")
+      AgentIcon(provider: account.provider, size: 23)
+        .frame(width: 38, height: 38).background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 10))
       VStack(alignment: .leading, spacing: 5) {
         Text(account.label).font(display.ui(14, .semibold))
           .lineLimit(1).truncationMode(.middle).help(account.label)
@@ -184,6 +185,7 @@ private struct AccountTransferRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
       HStack {
+        AgentIcon(provider: source.provider, size: 18)
         Text(source.provider.title).font(display.ui(15, .semibold)).help(source.name)
         Spacer()
         Button("登録解除…", action: remove).mantaButtonStyle(.manta(.link))
@@ -287,7 +289,8 @@ struct RegisterAccount: View {
     VStack(spacing: 0) {
       ForEach(links, id: \.self) { link in
         HStack(spacing: 13) {
-          SettingsIcon(systemName: "person.crop.circle")
+          AgentIcon(provider: link.provider, size: 23)
+            .frame(width: 38, height: 38).background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 10))
           VStack(alignment: .leading, spacing: 4) {
             Text(link.provider.title).font(display.ui(14, .semibold))
             Text(verbatim: link.label).font(display.ui(13)).foregroundStyle(Color.mantaMuted)

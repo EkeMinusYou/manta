@@ -2,11 +2,12 @@ import SwiftUI
 
 extension Choice {
   func modelLabel(_ provider: Provider) -> String {
+    let suffix = effort.map { " · " + Effort.label($0) } ?? ""
     if provider == .go {
       let id = model.isEmpty ? GoModel.standard : model
-      return id.hasPrefix("opencode-go/") ? String(id.dropFirst("opencode-go/".count)) : id
+      return (id.hasPrefix("opencode-go/") ? String(id.dropFirst("opencode-go/".count)) : id) + suffix
     }
-    return model.isEmpty ? "既定" : model
+    return (model.isEmpty ? "既定" : model) + suffix
   }
 }
 
@@ -58,12 +59,15 @@ struct AgentPicker: View {
       let multiple = allowed.contains { $0.provider == account.provider && $0.id != account.id }
       let name = multiple ? account.usageLabel(in: allowed) : account.provider.title
       let model = current.modelLabel(account.provider)
-      if !multiple && account.provider == .claude && model.hasPrefix("claude-") { return model }
+      if !multiple && !current.model.isEmpty {
+        return account.provider == .claude && model.hasPrefix("claude-") ? String(model.dropFirst(7)) : model
+      }
       return name + " · " + model
     } ?? "未設定"
     let automatic = role == .worker ? bot.automaticWorker : automaticTask
     let value = (role == .worker ? "ワーカー · " : "") + (automatic ? "Bot に任せる" : agent)
-    DropdownButton(label: role.rawValue + "のエージェントとモデル", value: value, style: .inline) { _ in
+    DropdownButton(label: role.rawValue + "のエージェントとモデル", value: value,
+                   provider: automatic ? nil : account?.provider, symbol: automatic ? "wand.and.stars" : nil, style: .inline) { _ in
       AgentOptions(role: role, current: current, accounts: allowed, original: original ?? role.current(bot),
                    inherits: automatic, allowAutomatic: role == .task && original == nil && bot.automaticWorker, select: select)
         .id(bot.id)
@@ -83,6 +87,7 @@ struct AgentOptions: View {
   var allowAutomatic = false
   var fixedAccount = false
   var preview: [AgentModel]?
+  var previewEffort: String?
   let select: (Choice) -> Void
   @State private var browsing: String?
   @State private var refresh = 0
@@ -124,9 +129,9 @@ struct AgentOptions: View {
             Text(permission?.title ?? mode).foregroundStyle(permission?.tone == .caution ? Color.mantaWarning : Color.mantaMuted)
           }.font(display.ui(12, .medium)).foregroundStyle(Color.mantaMuted)
         }
-        ModelOptions(account: account, selection: !inherits && current.accountID == account.id ? current.model : nil,
-                     preview: preview) { model in
-          select(role.replacing(original ?? current, with: account, model: model))
+        ModelOptions(account: account, selection: !inherits && current.accountID == account.id ? current : nil,
+                     preview: preview, focusedModel: previewEffort) { model, effort in
+          select(role.replacing(original ?? current, with: account, model: model, effort: effort))
         }
         .id(account).id(refresh).padding(.horizontal, -8)
       } else {
@@ -142,24 +147,17 @@ private struct ModelOptions: View {
   @EnvironmentObject private var store: Store
   @Environment(\.display) private var display
   let account: Account
-  let selection: String?
+  let selection: Choice?
   let preview: [AgentModel]?
-  let select: (String) -> Void
+  @State var focusedModel: String?
+  let select: (String, String?) -> Void
   @State private var models: [AgentModel]?
   @State private var problem: String?
 
   var body: some View {
     Group {
       if let items = preview ?? models {
-        let options = Self.options(items, for: account.provider)
-        VStack(alignment: .leading, spacing: 0) {
-          if let selection, !options.contains(where: { $0.id == selection }) {
-            Text("現在のモデルは候補にありません。選び直してください。")
-              .font(display.ui(12)).foregroundStyle(Color.mantaWarning).padding(.horizontal, 8)
-          }
-          DropdownList(options: options, selection: selection, width: 382, searchPrompt: "モデルを検索",
-                       maximumListHeight: 218, select: select)
-        }
+        picker(items)
       } else if let problem {
         Text(verbatim: problem).font(display.ui(13)).foregroundStyle(Color.mantaWarning)
           .fixedSize(horizontal: false, vertical: true).padding(12).frame(maxWidth: .infinity, minHeight: 96)
@@ -189,17 +187,84 @@ private struct ModelOptions: View {
     }
   }
 
-  static func options(_ items: [AgentModel], for provider: Provider) -> [DropdownOption<String>] {
-    var rows = [DropdownOption<String>]()
-    if provider != .go || items.contains(where: \.isDefault) {
-      let name = items.first(where: \.isDefault)?.title
+  @ViewBuilder private func picker(_ items: [AgentModel]) -> some View {
+    let list = ModelMenu(items: items, provider: account.provider, choice: selection)
+    VStack(alignment: .leading, spacing: 0) {
+      if let id = focusedModel, let model = list.models[id] {
+        Button {
+          focusedModel = nil
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: "chevron.left")
+            AgentIcon(provider: account.provider)
+            Text(model.title).lineLimit(1).truncationMode(.middle)
+          }
+        }.mantaButtonStyle(.manta(.link)).padding(.horizontal, 8).help("モデル一覧に戻る")
+        Text("Effort（推論の強さ）").font(display.ui(13, .semibold))
+          .foregroundStyle(Color.mantaMuted).padding(.horizontal, 10).padding(.top, 10)
+        DropdownList(options: list.levels(for: model), selection: list.selectedID == id ? list.effort ?? "" : nil,
+                     width: 382, maximumListHeight: 238) { effort in
+          select(id, effort.isEmpty ? nil : effort)
+        }.id(id)
+      } else {
+        if let warning = list.warning {
+          Text(warning).font(display.ui(12)).foregroundStyle(Color.mantaWarning).padding(.horizontal, 8)
+        }
+        DropdownList(options: list.rows, selection: list.selectedID, width: 382, searchPrompt: "モデルを検索",
+                     maximumListHeight: 218, submenus: list.submenus) { model in
+          if list.submenus.contains(model) { focusedModel = model }
+          else { select(model, nil) }
+        }
+      }
+    }
+  }
+}
+
+struct ModelMenu {
+  let provider: Provider
+  var models = [String: AgentModel]()
+  var rows = [DropdownOption<String>]()
+  var submenus = Set<String>()
+  var selectedID: String?
+  var effort: String?
+  var warning: String?
+
+  init(items: [AgentModel], provider: Provider, choice: Choice?) {
+    self.provider = provider
+    selectedID = choice?.model
+    effort = choice?.effort
+    var entries = items.filter { !(provider == .claude && $0.id == "default") }
+    let standard = items.first(where: \.isDefault)
+    if provider != .go || standard != nil {
       let label = provider == .go ? "Manta の既定" : "CLI の既定"
-      rows.append(.init("", name.map { label + " · " + $0 } ?? label))
+      var row = AgentModel(id: "", title: standard.map { label + " · " + $0.title } ?? label,
+                           efforts: standard?.efforts ?? [])
+      row.missingEfforts = standard?.missingEfforts ?? false
+      entries.insert(row, at: 0)
     }
-    for item in items where !(provider == .claude && item.id == "default") {
-      let detail = item.title.lowercased() == item.id.lowercased() ? nil : item.id
-      rows.append(.init(item.id, item.title, detail: detail))
+    for item in entries {
+      models[item.id] = item
+      if !item.efforts.isEmpty { submenus.insert(item.id) }
+      if provider == .agy, let choice, choice.effort == nil,
+         let level = item.efforts.first(where: { item.id + "-" + $0 == choice.model }) {
+        selectedID = item.id
+        effort = level
+      }
+      let detail = item.id.isEmpty || item.title.lowercased() == item.id.lowercased() ? nil : item.id
+      rows.append(.init(item.id, item.title, provider: provider, detail: detail))
     }
-    return rows
+    if let selectedID, models[selectedID] == nil {
+      warning = "現在のモデルは候補にありません。選び直してください。"
+    } else if items.contains(where: \.missingEfforts) {
+      warning = "一部の推論設定を取得できませんでした。再取得するか、既定で使用できます。"
+    } else if let selectedID, let effort, models[selectedID]?.efforts.contains(effort) != true {
+      warning = "現在の推論の強さは候補にありません。選び直してください。"
+    }
+  }
+
+  func levels(for model: AgentModel) -> [DropdownOption<String>] {
+    var result = model.efforts.map { DropdownOption($0, Effort.label($0)) }
+    if provider != .agy { result.insert(.init("", "既定"), at: 0) }
+    return result
   }
 }

@@ -40,11 +40,17 @@ enum Preview {
         Bot(id: "haru", name: "ハル", allowed: [personal.id], main: choice),
       ], accounts: [personal, work], projects: projects, mainBotID: bot.id)
     let exampleModels = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map {
-      AgentModel(id: $0, title: $0.uppercased(), isDefault: $0 == "gpt-6.3-astra")
+      AgentModel(id: $0, title: $0.uppercased(), isDefault: $0 == "gpt-6.3-astra", efforts: ["low", "medium", "high", "xhigh"])
     }
-    let exampleChoice = Choice(accountID: personal.id, model: "gpt-6.2-sol")
+    let exampleChoice = Choice(accountID: personal.id, model: "gpt-6.2-sol", effort: "high")
     try render(AgentOptions(role: .conversation, current: exampleChoice, accounts: [personal, work],
                             preview: exampleModels, select: { _ in }), store, "model-picker", 398, 428, dark: true)
+    try render(AgentOptions(role: .conversation, current: exampleChoice, accounts: [personal, work],
+                            preview: exampleModels, previewEffort: exampleChoice.model, select: { _ in }), store,
+               "effort-picker", 398, 446, dark: true)
+    try render(HStack(spacing: 18) {
+      ForEach(Provider.allCases) { provider in AgentIcon(provider: provider, size: 24) }
+    }, store, "agent-icons", 210, 64)
     try render(AgentOptions(role: .worker, current: exampleChoice, accounts: [personal, work],
                             inherits: true, preview: exampleModels, select: { _ in }), store, "worker-picker", 398, 468)
     try profileExamples(home: home.appendingPathComponent("profile"), bot: bot, account: personal)
@@ -337,7 +343,7 @@ enum Preview {
     let original = store.library
     store.library.bots[0].allowed.append(work.id)
     store.library.bots[0].main = exampleChoice
-    store.library.bots[0].worker = Choice(accountID: work.id, model: "claude-sonnet-4-6")
+    store.library.bots[0].worker = Choice(accountID: work.id, model: "claude-sonnet-4-6", effort: "xhigh")
     try render(ContentView(), store, "agent-compact", 860, 600, dark: true)
     var task = Job(botID: bot.id, project: projects[0], choice: store.library.bots[0].workerChoice,
                    prompt: "入力中の表示を確認して、テストを追加してください。")

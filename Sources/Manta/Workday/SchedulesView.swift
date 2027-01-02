@@ -210,7 +210,7 @@ struct ScheduleOwner: View {
         let choice = entry.choice(for: bot)
         if let account = store.accounts.first(where: { $0.id == choice.accountID }) {
           Text(account.label).fontWeight(.semibold).textSelection(.enabled)
-          if !choice.model.isEmpty { DeskNote(choice.model) }
+          if !choice.modelDescription.isEmpty { DeskNote(choice.modelDescription) }
           let permissions = DropdownOption.permissions(for: account.provider, current: choice.mode)
           if let option = permissions.first(where: { $0.id == choice.mode }) {
             DeskNote(option.title, warning: option.tone == .caution)
