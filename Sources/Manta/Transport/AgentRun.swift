@@ -142,13 +142,8 @@ final class AgentRun: @unchecked Sendable {
             }
         case .go:
             let model = try GoModel.resolve(choice.model)
-            var config: WireObject = [
-                "model": model, "update": "disable",
-                "policies": [
-                    ["action": "provider.use", "resource": "*", "effect": "deny"],
-                    ["action": "provider.use", "resource": "opencode-go", "effect": "allow"]
-                ]
-            ]
+            var config = GoModel.configuration()
+            config["model"] = model
             if choice.mode == "ask" {
                 config["permissions"] = [["action": "*", "resource": "*", "effect": "ask"]]
             }

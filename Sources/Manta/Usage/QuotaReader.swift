@@ -6,7 +6,7 @@ enum QuotaReader {
     if account.provider == .go, let link = account.link, !link.sharesOpenCode {
       throw MantaError("OpenCode Go の API キー連携では使用枠を取得できません。")
     }
-    let directory = try accountDirectory(account, home: home)
+    let directory = try CLIProbe.accountDirectory(account, home: home)
     var environment = AgentRun.environment(account, home: home)
     if account.provider != .claude { environment["HOME"] = directory.path }
     environment["SSH_AUTH_SOCK"] = nil
@@ -31,7 +31,7 @@ enum QuotaReader {
       let wire = AgentWire(process: process)
       defer { wire.close() }
       do {
-        return try withProcess(process) { _ in
+        return try CLIProbe.withProcess(process) { _ in
           try CodexAuthentication.initialize(wire, authentication: authentication, timeout: 5)
           return UsageReading.codex(
             try wire.rpc("account/rateLimits/read", [:], jsonRPC: false, timeout: 15) { message in
@@ -75,36 +75,6 @@ enum QuotaReader {
     }
   }
 
-  private static func accountDirectory(_ account: Account, home: URL) throws -> URL {
-    let directory = AgentRun.accountDirectory(account, home: home).standardizedFileURL
-    let base = home.resolvingSymlinksInPath().standardizedFileURL
-    let expected = AgentRun.accountDirectory(account, home: base).standardizedFileURL
-    guard Library.valid(account.name), directory.resolvingSymlinksInPath() == expected,
-      (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-    else { throw MantaError("使用量を確認するアカウントの保存先が無効です。") }
-    return expected
-  }
-
-  private static func withProcess<T>(
-    _ process: Process, read: (DispatchSemaphore) throws -> T
-  ) throws -> T {
-    let terminated = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in terminated.signal() }
-    do { try process.run() } catch {
-      throw MantaError("使用量を取得する CLI を起動できませんでした。")
-    }
-    defer {
-      if process.isRunning {
-        process.terminate()
-        if terminated.wait(timeout: .now() + .milliseconds(250)) == .timedOut, process.isRunning {
-          kill(process.processIdentifier, SIGKILL)
-        }
-      }
-      process.waitUntilExit()
-    }
-    return try read(terminated)
-  }
-
   private static func output(_ process: Process, timeout: Int) throws -> Data {
     let pipe = Pipe()
     process.standardInput = FileHandle.nullDevice
@@ -113,7 +83,7 @@ enum QuotaReader {
       process.standardError = pipe
     }
     let deadline = DispatchTime.now() + .seconds(timeout)
-    return try withProcess(process) { terminated in
+    return try CLIProbe.withProcess(process) { terminated in
       var buffer = Data()
       let handle = pipe.fileHandleForReading
       while true {

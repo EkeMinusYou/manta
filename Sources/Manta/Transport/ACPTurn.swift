@@ -1,8 +1,20 @@
 import Foundation
 
 enum GoModel {
+    static let standard = "opencode-go/kimi-k3"
+
+    static func configuration() -> WireObject {
+        [
+            "update": "disable",
+            "policies": [
+                ["action": "provider.use", "resource": "*", "effect": "deny"],
+                ["action": "provider.use", "resource": "opencode-go", "effect": "allow"]
+            ]
+        ]
+    }
+
     static func resolve(_ requested: String) throws -> String {
-        let model = requested.isEmpty ? "opencode-go/kimi-k3" : requested
+        let model = requested.isEmpty ? standard : requested
         guard model.range(of: #"^opencode-go/[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil else {
             throw AgentFailure(message: "OpenCode Go では opencode-go/ のモデルを指定してください。")
         }
